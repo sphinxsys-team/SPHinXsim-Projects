@@ -1,7 +1,15 @@
 #include "material_builder.h"
 
+#include "base_body.hpp"
+#include "diffusion_reaction.h"
+#include "elastic_solid.h"
 #include "fluid_dynamics_builder.h"
-#include "sphinxsys.h"
+#include "general_continuum.h"
+#include "sphinxsys_entity.h"
+#include "viscosity.h"
+#include "weakly_compressible_fluid.h"
+
+#include <nlohmann/json.hpp>
 
 namespace SPH
 {
@@ -205,11 +213,11 @@ void MaterialBuilder::addViscosity(EntityManager &config_manager, SPHBody &sph_b
 {
     Real mu_ref = 0.0;
     auto &scaling_config = config_manager.getEntity<ScalingConfig>("ScalingConfig");
-    Real denisty = sph_body.getMatterMaterial().ReferenceDensity();
+    Real density = sph_body.getMatterMaterial().ReferenceDensity();
 
     if (config.contains("Reynolds_number"))
     {
-        mu_ref = denisty / scaling_config.jsonToReal(config.at("Reynolds_number"), "Dimensionless");
+        mu_ref = density / scaling_config.jsonToReal(config.at("Reynolds_number"), "Dimensionless");
     }
     else
     {

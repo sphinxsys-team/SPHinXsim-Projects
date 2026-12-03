@@ -165,6 +165,7 @@
     {
       "name": "AirBody",
       "surface_type": "open_boundary",
+      "no_gravity": true,
       "particle_reserve_factor": 1.0,
       "material": {
         "type": "weakly_compressible_fluid",

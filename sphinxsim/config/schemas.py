@@ -61,7 +61,7 @@ class BodyShapeType(str, Enum):
     BOX = "box"
     BOUNDING_BOX = "bounding_box"
     EXPANDED_BOX = "expanded_box"
-    EXTRUDE_SHAPE = "extrude_shape"    
+    EXTRUDE_SHAPE = "extrude_shape"
     COMPLEX_SHAPE = "complex_shape"
     MULTIPOLYGON = "multipolygon"
     CYLINDER = "cylinder"
@@ -321,7 +321,7 @@ class ShapeConfig(BaseModel):
             if not self.original or self.expansion is None:
                 raise ValueError("expanded_box shape requires original and expansion")
             return self
-        
+
         if self.type == BodyShapeType.EXTRUDE_SHAPE:
             if not self.original or self.thickness is None:
                 raise ValueError("extrude_shape requires original and thickness")
@@ -852,6 +852,7 @@ class MaterialConfig(BaseModel):
 class FluidBodyConfig(BaseModel):
     name: str = Field(..., min_length=1)
     material: MaterialConfig
+    has_gravity: bool = Field(default=True, strict=True)
     surface_type: Literal["free_surface", "confined", "open_boundary", "free_stream"] = "free_surface"
     particle_reserve_factor: Optional[float] = Field(default=None, gt=0)
 
@@ -872,6 +873,7 @@ class FluidBodyConfig(BaseModel):
 class SolidBodyConfig(BaseModel):
     name: str = Field(..., min_length=1)
     material: MaterialConfig
+    has_gravity: bool = Field(default=False, strict=True)
     is_moving: bool = False
     adaptation_ratios: Optional[List[float]] = Field(default=None, min_length=2, max_length=2)
 
@@ -885,6 +887,7 @@ class SolidBodyConfig(BaseModel):
 class ContinuumBodyConfig(BaseModel):
     name: str = Field(..., min_length=1)
     material: MaterialConfig
+    has_gravity: bool = Field(default=True, strict=True)
 
     @model_validator(mode="after")
     def _material_type(self) -> "ContinuumBodyConfig":

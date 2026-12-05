@@ -87,10 +87,15 @@ class _ShellPreviewRuntime(JsonEditorMixin):
         self.plotter: Any | None = None
         self.last_signature: str | None = None
         self._using_background_plotter = False
+        self._preview_visibility: dict[str, bool] = {}
+        self._preview_visualizer: Any | None = None
+        self._preview_path: Path | None = None
         self._preview_spatial_dim: int | None = None
         self._hover_interactor: Any | None = None
         self._hover_observer_tag: Any | None = None
-        self._annotation_click_observer_tag: Any | None = None
+        self._annotation_interaction_filter: Any | None = None
+        self._annotation_ui_state: dict[str, dict[str, Any]] = {}
+        self._annotation_ui_state_path: str | None = None
         self._json_editor: Any | None = None
         self._particle_visibility: Any | None = None
         self._particle_menu_filter: Any | None = None
@@ -101,6 +106,7 @@ class _ShellPreviewRuntime(JsonEditorMixin):
         self._pending_simulation: Any | None = None
         self._pending_runtime_config_path: Path | None = None
         self._pending_initialized = False
+        self._active_run_simulation: Any | None = None
         self._live_run_thread: Thread | None = None
         self._live_refresh_timer: Any | None = None
         self._live_output_dir: Path | None = None
@@ -110,6 +116,12 @@ class _ShellPreviewRuntime(JsonEditorMixin):
         self._live_result_catalog: Any | None = None
         self._live_playback_queue: list[tuple[float, dict[str, Path]]] = []
         self._live_replay_mode = False
+        self._replay_frames: list[tuple[float, dict[str, Path]]] = []
+        self._replay_index: int = -1
+        self._replay_loop = False
+        self._replay_relaxation = False
+        self._replay_toolbar: Any | None = None
+        self._replay_ui: dict[str, Any] | None = None
         self._animation_output_dir: Path | None = None
         self._animation_particle_body_names: set[str] = set()
         self._animation_particle_colours: dict[str, Any] = {}
@@ -137,11 +149,22 @@ class _ShellPreviewRuntime(JsonEditorMixin):
         self._remove_hover_observer()
         self.stop_file_watch()
         self._stop_live_refresh()
+        active_sim = self._active_run_simulation
+        self._active_run_simulation = None
+        if getattr(active_sim, "_is_subprocess_simulation", False) is True:
+            active_sim.close()
         self.discard_pending_simulation()
         self._agent_observer = None
         self.plotter = None
+        self._replay_toolbar = None
+        self._replay_ui = None
+        self._replay_frames = []
+        self._replay_index = -1
+        self._replay_loop = False
+        self._replay_relaxation = False
         self._particle_time_display = None
         self._json_editor = None
+        self._preview_visualizer = None
         self._particle_visibility = None
         self._particle_menu_filter = None
         self._particle_scene_path = None
@@ -153,6 +176,8 @@ class _ShellPreviewRuntime(JsonEditorMixin):
         self._last_shape_bounds = None
         self._last_config = None
         self._last_config_path = None
+        self._annotation_ui_state.clear()
+        self._annotation_ui_state_path = None
 
     def _on_preview_window_closed(self, *_args: Any) -> None:
         """Handle a user closing the Qt window outside the shell command loop."""
@@ -182,8 +207,11 @@ class _ShellPreviewRuntime(JsonEditorMixin):
 
     def discard_pending_simulation(self) -> None:
         """Release a simulation retained by ``preview --with-particles``."""
+        simulation = self._pending_simulation
         self._pending_simulation = None
         self._pending_initialized = False
+        if getattr(simulation, "_is_subprocess_simulation", False) is True:
+            simulation.close()
         runtime_config_path = self._pending_runtime_config_path
         self._pending_runtime_config_path = None
         _remove_temporary_file(runtime_config_path, "preview configuration")
@@ -416,7 +444,12 @@ class _ShellPreviewRuntime(JsonEditorMixin):
             self._watch_timer = timer
         return 0
 
-    def _stop_live_refresh(self, *, preserve_context: bool = False) -> None:
+    def _stop_live_refresh(
+        self,
+        *,
+        preserve_context: bool = False,
+        preserve_replay: bool = False,
+    ) -> None:
         timer = self._live_refresh_timer
         self._live_refresh_timer = None
         if timer is not None:
@@ -428,10 +461,345 @@ class _ShellPreviewRuntime(JsonEditorMixin):
             self._live_output_dir = None
             self._live_particle_body_names = set()
             self._live_particle_colours = {}
+            self._live_particle_versions = {}
+        elif not preserve_replay:
+            self._live_particle_versions = {}
         self._live_result_catalog = None
-        self._live_particle_versions = {}
         self._live_playback_queue = []
         self._live_replay_mode = False
+        if not preserve_replay:
+            self._replay_frames = []
+            self._replay_index = -1
+            if self._replay_toolbar is not None:
+                try:
+                    self._replay_toolbar.hide()
+                except Exception:
+                    pass
+        else:
+            self._sync_replay_toolbar_ui()
+
+    def _render_replay_snapshot(
+        self, sequence: float, body_snapshots: dict[str, Path]
+    ) -> bool:
+        from sphinxsim.visualization.live_particles import add_or_update_particle_actor
+
+        updated = False
+        for body_name, vtp_path in body_snapshots.items():
+            try:
+                with warnings.catch_warnings():
+                    warnings.filterwarnings("ignore", message=".*vtkXMLPolyDataReader.*")
+                    import pyvista as pv
+
+                    mesh = pv.read(str(vtp_path))
+            except Exception:
+                continue
+            if getattr(mesh, "n_points", None) == 0:
+                continue
+            updated = True
+            self._live_particle_versions[body_name] = (str(vtp_path), sequence)
+            actor = add_or_update_particle_actor(
+                self.plotter,
+                body_name,
+                mesh,
+                self._live_particle_colours.get(body_name),
+            )
+            generation = vtp_path.stem[len(body_name) + 1 :].startswith("ite_")
+            if self._particle_visibility is not None:
+                self._particle_visibility.add_actor(
+                    body_name, actor, mesh, initialized=not generation
+                )
+            self._update_particle_time(body_name, mesh, generation=generation)
+        if updated and self.plotter is not None:
+            self.plotter.render()
+        return updated
+
+    def _display_replay_frame(self, index: int) -> bool:
+        if not self._replay_frames or self.plotter is None:
+            return False
+        clamped = max(0, min(int(index), len(self._replay_frames) - 1))
+        self._replay_index = clamped
+        sequence, body_snapshots = self._replay_frames[clamped]
+        updated = self._render_replay_snapshot(sequence, body_snapshots)
+        self._sync_replay_toolbar_ui()
+        return updated
+
+    def _ensure_replay_toolbar(self) -> Any | None:
+        if self.plotter is None or not self._using_background_plotter:
+            return None
+        try:
+            from qtpy import QtCore, QtWidgets
+        except ImportError:
+            return None
+
+        app_window = getattr(self.plotter, "app_window", None)
+        if not isinstance(app_window, QtWidgets.QMainWindow):
+            return None
+
+        if self._replay_toolbar is None:
+            toolbar = QtWidgets.QToolBar("Replay Controls", app_window)
+            toolbar.setObjectName("sphinxsim-replay-toolbar")
+            toolbar.setMovable(True)
+            toolbar.setStyleSheet(
+                "QToolBar#sphinxsim-replay-toolbar { "
+                "background: #202329; border: 0; border-bottom: 1px solid #3b4049; "
+                "spacing: 4px; padding: 2px 6px; }"
+                "QToolBar#sphinxsim-replay-toolbar QLabel { color: #d8dce3; padding: 0 4px; }"
+                "QToolBar#sphinxsim-replay-toolbar QToolButton { "
+                "min-width: 28px; min-height: 24px; padding: 2px 6px; "
+                "background: #24272d; color: #f0f2f5; border: 1px solid #4a505b; border-radius: 3px; "
+                "font-weight: 600; }"
+                "QToolBar#sphinxsim-replay-toolbar QToolButton:hover { "
+                "background: #30343c; color: #ffffff; border-color: #75a9d0; }"
+                "QToolBar#sphinxsim-replay-toolbar QToolButton:pressed, "
+                "QToolBar#sphinxsim-replay-toolbar QToolButton:checked { "
+                "background: #315f8c; color: #ffffff; border-color: #80bde8; }"
+                "QToolBar#sphinxsim-replay-toolbar QToolButton:disabled { "
+                "background: #202329; color: #68707a; border-color: #343a43; }"
+                "QToolBar#sphinxsim-replay-toolbar QSpinBox { "
+                "min-height: 22px; min-width: 84px; padding: 1px 6px; "
+                "background: #181a1f; color: #f0f2f5; border: 1px solid #4a505b; border-radius: 3px; }"
+                "QToolBar#sphinxsim-replay-toolbar QSlider::groove:horizontal { "
+                "height: 6px; background: #15171c; border: 1px solid #3b4049; border-radius: 3px; }"
+                "QToolBar#sphinxsim-replay-toolbar QSlider::sub-page:horizontal { "
+                "background: #3d75ab; border-radius: 3px; }"
+                "QToolBar#sphinxsim-replay-toolbar QSlider::handle:horizontal { "
+                "width: 12px; margin: -4px 0; background: #e6e8ec; "
+                "border: 1px solid #5794cf; border-radius: 6px; }"
+            )
+
+            mode_label = QtWidgets.QLabel("Replay:", toolbar)
+            mode_label.setObjectName("sphinxsim-replay-mode-label")
+            toolbar.addWidget(mode_label)
+
+            def _make_btn(
+                obj_name: str,
+                text: str,
+                tooltip: str,
+                callback: Callable[..., Any],
+                *,
+                checkable: bool = False,
+            ) -> Any:
+                btn = QtWidgets.QToolButton(toolbar)
+                btn.setObjectName(obj_name)
+                btn.setText(text)
+                btn.setToolTip(tooltip)
+                btn.setCheckable(checkable)
+                if checkable:
+                    btn.toggled.connect(callback)
+                else:
+                    btn.clicked.connect(lambda _checked=False: callback())
+                toolbar.addWidget(btn)
+                return btn
+
+            first_btn = _make_btn(
+                "sphinxsim-replay-first", "|<", "First step", self.replay_first_step
+            )
+            prev_btn = _make_btn(
+                "sphinxsim-replay-prev", "<", "Back step", self.replay_step_backward
+            )
+            play_btn = QtWidgets.QToolButton(toolbar)
+            play_btn.setObjectName("sphinxsim-replay-play-pause")
+            play_btn.setText("▶")
+            play_btn.setToolTip("Play / Pause")
+            play_btn.setCheckable(True)
+            play_btn.clicked.connect(lambda _checked=False: self.replay_toggle_play())
+            toolbar.addWidget(play_btn)
+            next_btn = _make_btn(
+                "sphinxsim-replay-next", ">", "Forward step", self.replay_step_forward
+            )
+            last_btn = _make_btn(
+                "sphinxsim-replay-last", ">|", "Last step", self.replay_last_step
+            )
+            loop_btn = _make_btn(
+                "sphinxsim-replay-loop",
+                "↻ Loop",
+                "Loop playback",
+                self.replay_set_loop,
+                checkable=True,
+            )
+
+            toolbar.addSeparator()
+            step_label = QtWidgets.QLabel("Step:", toolbar)
+            toolbar.addWidget(step_label)
+
+            slider = QtWidgets.QSlider(QtCore.Qt.Orientation.Horizontal, toolbar)
+            slider.setObjectName("sphinxsim-replay-slider")
+            slider.setMinimumWidth(180)
+            slider.setMaximumWidth(320)
+            slider.setToolTip("Drag to pick a step")
+            slider.valueChanged.connect(self.replay_go_to_step)
+            toolbar.addWidget(slider)
+
+            spinbox = QtWidgets.QSpinBox(toolbar)
+            spinbox.setObjectName("sphinxsim-replay-step-spinbox")
+            spinbox.setKeyboardTracking(False)
+            spinbox.setToolTip("Pick step index")
+            spinbox.valueChanged.connect(self.replay_go_to_step)
+            toolbar.addWidget(spinbox)
+
+            info_label = QtWidgets.QLabel("", toolbar)
+            info_label.setObjectName("sphinxsim-replay-frame-info")
+            toolbar.addWidget(info_label)
+
+            close_btn = _make_btn(
+                "sphinxsim-replay-close",
+                "✕",
+                "Hide replay controls",
+                self._close_replay_toolbar,
+            )
+
+            app_window.addToolBar(QtCore.Qt.ToolBarArea.TopToolBarArea, toolbar)
+            self._replay_toolbar = toolbar
+            self._replay_ui = {
+                "mode_label": mode_label,
+                "first": first_btn,
+                "prev": prev_btn,
+                "play": play_btn,
+                "next": next_btn,
+                "last": last_btn,
+                "loop": loop_btn,
+                "slider": slider,
+                "spinbox": spinbox,
+                "info": info_label,
+                "close": close_btn,
+            }
+
+        self._replay_toolbar.show()
+        self._sync_replay_toolbar_ui()
+        return self._replay_toolbar
+
+    def _close_replay_toolbar(self) -> None:
+        self.replay_pause()
+        if self._replay_toolbar is not None:
+            self._replay_toolbar.hide()
+
+    def _sync_replay_toolbar_ui(self) -> None:
+        if self._replay_ui is None:
+            return
+        try:
+            from qtpy import QtCore
+        except ImportError:
+            return
+
+        total = len(self._replay_frames)
+        max_idx = max(0, total - 1)
+        has_frame = 0 <= self._replay_index < total
+        cur_idx = self._replay_index if has_frame else 0
+        playing = bool(self._live_replay_mode)
+
+        ui = self._replay_ui
+        ui["mode_label"].setText("Relaxation:" if self._replay_relaxation else "Replay:")
+        ui["first"].setEnabled(total > 0 and (not has_frame or cur_idx > 0))
+        ui["prev"].setEnabled(total > 0 and cur_idx > 0)
+        ui["play"].setEnabled(total > 0)
+        ui["next"].setEnabled(total > 0 and (not has_frame or cur_idx < max_idx))
+        ui["last"].setEnabled(total > 0 and (not has_frame or cur_idx < max_idx))
+
+        with QtCore.QSignalBlocker(ui["play"]):
+            ui["play"].setChecked(playing)
+            ui["play"].setText("⏸" if playing else "▶")
+            ui["play"].setToolTip("Pause" if playing else "Play")
+
+        with QtCore.QSignalBlocker(ui["loop"]):
+            ui["loop"].setChecked(bool(self._replay_loop))
+
+        with QtCore.QSignalBlocker(ui["slider"]):
+            ui["slider"].setRange(0, max_idx)
+            ui["slider"].setValue(cur_idx)
+            ui["slider"].setEnabled(total > 1)
+
+        with QtCore.QSignalBlocker(ui["spinbox"]):
+            ui["spinbox"].setRange(0, max_idx)
+            ui["spinbox"].setSuffix(f" / {max_idx}")
+            ui["spinbox"].setValue(cur_idx)
+            ui["spinbox"].setEnabled(total > 1)
+
+        if total > 0 and 0 <= self._replay_index < total:
+            seq = self._replay_frames[self._replay_index][0]
+            seq_str = str(int(seq)) if float(seq).is_integer() else f"{seq:g}"
+            prefix = "ite" if self._replay_relaxation else "frame"
+            ui["info"].setText(f"({prefix} {seq_str})")
+        else:
+            ui["info"].setText("")
+
+    def replay_pause(self) -> None:
+        """Pause active replay playback while keeping the current frame and controls."""
+        self._stop_live_refresh(preserve_context=True, preserve_replay=True)
+
+    def replay_play(self) -> int:
+        """Start or resume replay playback from the current step."""
+        if not self._replay_frames:
+            return self.replay_animation(relaxation=self._replay_relaxation)
+        if self._live_replay_mode:
+            return 0
+        try:
+            from qtpy import QtCore
+        except ImportError as exc:
+            print(
+                f"❌ Animation replay requires Qt (`pyvistaqt` with `PySide6` or `PyQt5`): {exc}",
+                file=sys.stderr,
+            )
+            return 1
+
+        total = len(self._replay_frames)
+        if self._replay_index < 0 or self._replay_index >= total - 1:
+            start_idx = 0
+        else:
+            start_idx = self._replay_index + 1
+
+        self._stop_live_refresh(preserve_context=True, preserve_replay=True)
+        self._live_playback_queue = list(self._replay_frames[start_idx:])
+        self._live_replay_mode = True
+        timer = QtCore.QTimer()
+        timer.setInterval(round(1000 / _LIVE_PREVIEW_MAX_FPS))
+        timer.timeout.connect(self._refresh_live_particles)
+        timer.start()
+        self._live_refresh_timer = timer
+        self._sync_replay_toolbar_ui()
+        return 0
+
+    def replay_toggle_play(self) -> int:
+        """Toggle between playing and paused replay states."""
+        if self._live_replay_mode:
+            self.replay_pause()
+            return 0
+        return self.replay_play()
+
+    def replay_go_to_step(self, index: int) -> bool:
+        """Pause playback and display the requested 0-based replay step."""
+        if not self._replay_frames:
+            return False
+        self.replay_pause()
+        return self._display_replay_frame(index)
+
+    def replay_first_step(self) -> bool:
+        """Jump to the first available replay step."""
+        return self.replay_go_to_step(0)
+
+    def replay_last_step(self) -> bool:
+        """Jump to the last available replay step."""
+        if not self._replay_frames:
+            return False
+        return self.replay_go_to_step(len(self._replay_frames) - 1)
+
+    def replay_step_backward(self) -> bool:
+        """Step backward by one frame."""
+        if not self._replay_frames:
+            return False
+        cur = self._replay_index if self._replay_index >= 0 else 0
+        return self.replay_go_to_step(max(0, cur - 1))
+
+    def replay_step_forward(self) -> bool:
+        """Step forward by one frame."""
+        if not self._replay_frames:
+            return False
+        next_idx = 0 if self._replay_index < 0 else min(len(self._replay_frames) - 1, self._replay_index + 1)
+        return self.replay_go_to_step(next_idx)
+
+    def replay_set_loop(self, enabled: bool) -> None:
+        """Enable or disable looping at the end of replay playback."""
+        self._replay_loop = bool(enabled)
+        self._sync_replay_toolbar_ui()
 
     def _refresh_live_particles(self) -> None:
         """Refresh the latest body snapshots or advance an explicitly requested replay."""
@@ -466,53 +834,35 @@ class _ShellPreviewRuntime(JsonEditorMixin):
             if thread is not None and not thread.is_alive():
                 self._stop_live_refresh()
                 self._live_run_thread = None
+                if self._animation_run_completed:
+                    self.replay_animation(_autoplay=False)
             return
 
         if self._live_replay_mode and not self._live_playback_queue:
-            self._stop_live_refresh(preserve_context=True)
-            return
+            if self._replay_loop and self._replay_frames:
+                self._live_playback_queue = list(self._replay_frames)
+            else:
+                self._stop_live_refresh(preserve_context=True, preserve_replay=True)
+                return
 
-        from sphinxsim.visualization.live_particles import add_or_update_particle_actor
-
-        _, body_snapshots = self._live_playback_queue.pop(0)
-        updated = False
-        for body_name, vtp_path in body_snapshots.items():
-            try:
-                with warnings.catch_warnings():
-                    warnings.filterwarnings("ignore", message=".*vtkXMLPolyDataReader.*")
-                    import pyvista as pv
-                    mesh = pv.read(str(vtp_path))
-            except Exception:
-                continue
-            if getattr(mesh, "n_points", None) == 0:
-                continue
-            updated = True
-            actor = add_or_update_particle_actor(
-                self.plotter,
-                body_name,
-                mesh,
-                self._live_particle_colours.get(body_name),
+        sequence, body_snapshots = self._live_playback_queue.pop(0)
+        if self._replay_frames:
+            self._replay_index = next(
+                (i for i, (seq, _) in enumerate(self._replay_frames) if seq == sequence),
+                self._replay_index + 1,
             )
-            generation = vtp_path.stem[len(body_name) + 1:].startswith("ite_")
-            if self._particle_visibility is not None:
-                self._particle_visibility.add_actor(body_name, actor, mesh, initialized=not generation)
-            self._update_particle_time(body_name, mesh, generation=generation)
-        if updated:
-            self.plotter.render()
+        self._render_replay_snapshot(sequence, body_snapshots)
+        self._sync_replay_toolbar_ui()
 
         if self._live_replay_mode and not self._live_playback_queue:
-            self._stop_live_refresh(preserve_context=True)
-            print("✅ Particle animation replay completed.")
+            if self._replay_loop and self._replay_frames:
+                self._live_playback_queue = list(self._replay_frames)
+            else:
+                self._stop_live_refresh(preserve_context=True, preserve_replay=True)
+                print("✅ Particle animation replay completed.")
 
     def _start_live_refresh(self) -> None:
-        timer = self._live_refresh_timer
-        if timer is not None:
-            try:
-                timer.stop()
-            except Exception:
-                pass
-        self._live_refresh_timer = None
-        self._live_particle_versions = {}
+        self._stop_live_refresh(preserve_context=True, preserve_replay=False)
         from sphinxsim.results import ResultCatalog
 
         self._live_result_catalog = ResultCatalog()
@@ -530,8 +880,14 @@ class _ShellPreviewRuntime(JsonEditorMixin):
         timer.start()
         self._live_refresh_timer = timer
 
-    def replay_animation(self, *, relaxation: bool = False, _automatic: bool = False) -> int:
-        """Replay simulation or relaxation snapshots at no more than 25 FPS."""
+    def replay_animation(
+        self,
+        *,
+        relaxation: bool = False,
+        _automatic: bool = False,
+        _autoplay: bool = True,
+    ) -> int:
+        """Load simulation or relaxation snapshots and optionally play them at up to 25 FPS."""
         def unavailable(message: str) -> int:
             prefix = "⚠️ Relaxation playback unavailable:" if _automatic else "❌"
             print(f"{prefix} {message}", file=sys.stderr)
@@ -541,7 +897,7 @@ class _ShellPreviewRuntime(JsonEditorMixin):
         if thread is not None and thread.is_alive():
             return unavailable("Wait for the simulation to finish before replaying.")
         if not relaxation and not self._animation_run_completed:
-            return unavailable("Complete a successful animated run before replaying.")
+            return unavailable("Run the simulation before replaying.")
         if self._animation_output_dir is None or not self._animation_particle_body_names:
             return unavailable(
                 "No particle animation is available. Run 'run --with-animation', "
@@ -599,16 +955,30 @@ class _ShellPreviewRuntime(JsonEditorMixin):
             body_name: float("-inf")
             for body_name in self._live_particle_body_names
         }
-        self._live_playback_queue = [
+        frames = [
             (sequence, body_snapshots)
             for sequence, body_snapshots in sorted(snapshots.items())
         ]
-        self._live_replay_mode = True
+        self._replay_frames = frames
+        self._replay_relaxation = relaxation
+        self._replay_index = -1
+        self._live_playback_queue = list(frames) if _autoplay else []
+        self._live_replay_mode = _autoplay
+        if not _automatic:
+            self._ensure_replay_toolbar()
+        if not _autoplay:
+            self._sync_replay_toolbar_ui()
+            print(
+                f"ℹ️ Loaded {len(frames)} particle frames. "
+                "Press Play to start replay."
+            )
+            return 0
         timer = QtCore.QTimer()
         timer.setInterval(round(1000 / _LIVE_PREVIEW_MAX_FPS))
         timer.timeout.connect(self._refresh_live_particles)
         timer.start()
         self._live_refresh_timer = timer
+        self._sync_replay_toolbar_ui()
         print(
             f"▶️ Replaying {len(self._live_playback_queue)} particle frames "
             f"at up to {_LIVE_PREVIEW_MAX_FPS} FPS."
@@ -698,16 +1068,21 @@ class _ShellPreviewRuntime(JsonEditorMixin):
 
         try:
             print("\n🚀 Running simulation...")
+            self._active_run_simulation = simulation
             self._start_live_refresh()
 
             def run_simulation() -> None:
                 try:
                     simulation.run()
-                    self._animation_run_completed = True
                     print("✅ Simulation completed successfully!")
                 except Exception as exc:
                     print(f"❌ Continued run failed: {exc}", file=sys.stderr)
                 finally:
+                    self._animation_run_completed = True
+                    if self._active_run_simulation is simulation:
+                        self._active_run_simulation = None
+                    if getattr(simulation, "_is_subprocess_simulation", False) is True:
+                        simulation.close()
                     _remove_temporary_file(runtime_config_path, "preview configuration")
 
             run_thread = Thread(target=run_simulation, daemon=True)
@@ -724,6 +1099,10 @@ class _ShellPreviewRuntime(JsonEditorMixin):
             return 1
         finally:
             if not run_started:
+                if self._active_run_simulation is simulation:
+                    self._active_run_simulation = None
+                if getattr(simulation, "_is_subprocess_simulation", False) is True:
+                    simulation.close()
                 if self._live_run_thread is run_thread:
                     self._live_run_thread = previous_thread
                 _remove_temporary_file(runtime_config_path, "preview configuration")
@@ -809,31 +1188,129 @@ class _ShellPreviewRuntime(JsonEditorMixin):
                 font_size=int(font_size),
                 text_color=text_color,
                 always_visible=True,
-                **entry.get("label_options", {}),
+                show_points=False, **entry.get("label_options", {}),
             )
         except Exception:
             return actor
 
         if new_actor is not None:
             new_actor.SetVisibility(visible)
+        if self._preview_visualizer is not None and entry.get("visibility_keys"):
+            self._preview_visualizer.replace_visibility_actor(actor, new_actor, *entry["visibility_keys"])
         entry["actor"] = new_actor
         return new_actor
 
-    def _remove_hover_observer(self) -> None:
-        if self._hover_interactor is not None:
-            for tag in (
-                self._hover_observer_tag,
-                self._annotation_click_observer_tag,
-            ):
-                if tag is None:
+    @staticmethod
+    def _set_label_anchor(actor: Any, point: tuple[float, float, float]) -> bool:
+        try:
+            mapper = actor.GetMapper()
+            datasets = []
+            get_input = getattr(mapper, "GetInput", None)
+            if callable(get_input):
+                datasets.append(get_input())
+            get_connection = getattr(mapper, "GetInputConnection", None)
+            if callable(get_connection):
+                connection = get_connection(0, 0)
+                producer = connection.GetProducer() if connection is not None else None
+                if producer is not None:
+                    get_input_data = getattr(producer, "GetInputDataObject", None)
+                    if callable(get_input_data):
+                        datasets.append(get_input_data(0, 0))
+                    get_input = getattr(producer, "GetInput", None)
+                    if callable(get_input):
+                        datasets.append(get_input())
+            for dataset in datasets:
+                if dataset is None:
                     continue
-                try:
-                    self._hover_interactor.RemoveObserver(tag)
-                except Exception:
-                    pass
+                points = dataset.GetPoints()
+                if points is None or points.GetNumberOfPoints() == 0:
+                    continue
+                points.SetPoint(0, *point)
+                points.Modified()
+                dataset.Modified()
+                mapper.Modified()
+                actor.Modified()
+                return True
+        except Exception:
+            return False
+        return False
+
+    @staticmethod
+    def _world_to_display(
+        renderer: Any, point: tuple[float, float, float]
+    ) -> tuple[float, float, float]:
+        renderer.SetWorldPoint(float(point[0]), float(point[1]), float(point[2]), 1.0)
+        renderer.WorldToDisplay()
+        return tuple(float(value) for value in renderer.GetDisplayPoint())
+
+    @staticmethod
+    def _display_to_world(
+        renderer: Any, x: float, y: float, depth: float
+    ) -> tuple[float, float, float]:
+        renderer.SetDisplayPoint(float(x), float(y), float(depth))
+        renderer.DisplayToWorld()
+        world = renderer.GetWorldPoint()
+        if len(world) >= 4 and world[3] != 0.0:
+            return tuple(float(world[index] / world[3]) for index in range(3))
+        return tuple(float(world[index]) for index in range(3))
+
+    def _project_object_bounds(
+        self, renderer: Any, bounds: Any
+    ) -> tuple[float, float, float, float] | None:
+        try:
+            values = tuple(float(value) for value in bounds)
+        except (TypeError, ValueError):
+            return None
+        if len(values) != 6 or not all(math.isfinite(value) for value in values):
+            return None
+
+        projected = []
+        for x in (values[0], values[1]):
+            for y in (values[2], values[3]):
+                for z in (values[4], values[5]):
+                    try:
+                        px, py, _ = self._world_to_display(renderer, (x, y, z))
+                    except Exception:
+                        return None
+                    if math.isfinite(px) and math.isfinite(py):
+                        projected.append((px, py))
+        if not projected:
+            return None
+        xs, ys = zip(*projected)
+        return min(xs), min(ys), max(xs), max(ys)
+
+    def _unproject_within_object_bounds(
+        self,
+        renderer: Any,
+        bounds: Any,
+        x: float,
+        y: float,
+        depth: float,
+    ) -> tuple[float, float, float] | None:
+        projected_bounds = self._project_object_bounds(renderer, bounds)
+        if projected_bounds is None:
+            return None
+        left, bottom, right, top = projected_bounds
+        return self._display_to_world(
+            renderer,
+            min(max(float(x), left), right),
+            min(max(float(y), bottom), top),
+            depth,
+        )
+
+    def _remove_hover_observer(self) -> None:
+        if self._annotation_interaction_filter is not None and self.plotter is not None:
+            remove_filter = getattr(self.plotter, "removeEventFilter", None)
+            if callable(remove_filter):
+                remove_filter(self._annotation_interaction_filter)
+        self._annotation_interaction_filter = None
+        if self._hover_interactor is not None and self._hover_observer_tag is not None:
+            try:
+                self._hover_interactor.RemoveObserver(self._hover_observer_tag)
+            except Exception:
+                pass
         self._hover_interactor = None
         self._hover_observer_tag = None
-        self._annotation_click_observer_tag = None
 
     def _install_annotation_hover(self, visualizer: Any) -> None:
         self._remove_hover_observer()
@@ -848,7 +1325,8 @@ class _ShellPreviewRuntime(JsonEditorMixin):
             return
 
         entries = getattr(visualizer, "annotation_label_actors", None) or []
-        if not entries:
+        pick_paths = getattr(visualizer, "preview_pick_paths", {})
+        if not entries and not pick_paths:
             return
 
         iren_wrapper = getattr(self.plotter, "iren", None)
@@ -862,10 +1340,20 @@ class _ShellPreviewRuntime(JsonEditorMixin):
         except Exception:
             return
 
+        try:
+            from qtpy import QtCore, QtWidgets
+        except Exception:
+            QtCore = QtWidgets = None
+
+        config_path = getattr(visualizer, "config_path", None) or self._last_config_path
+        session_path = str(Path(config_path).resolve()) if config_path is not None else None
+        if self._annotation_ui_state_path != session_path:
+            self._annotation_ui_state.clear()
+            self._annotation_ui_state_path = session_path
+
         spec_entries: list[dict[str, Any]] = []
         hover_coordinate = vtk.vtkCoordinate()
         hover_coordinate.SetCoordinateSystemToWorld()
-        hover_installed = False
 
         def _apply_size(spec_index: int, font_size: int) -> None:
             entry = spec_entries[spec_index]
@@ -873,15 +1361,7 @@ class _ShellPreviewRuntime(JsonEditorMixin):
             if actor is not None and self._set_label_font_size(actor, font_size):
                 return
 
-            rebuilt_actor = self._rebuild_label_actor(entry, font_size)
-            if rebuilt_actor is not None:
-                entry["actor"] = rebuilt_actor
-                if hover_installed:
-                    editor = self._json_editor
-                    set_elements = editor.get("set_preview_elements") if isinstance(editor, dict) else None
-                    elements = getattr(visualizer, "preview_element_actors", None)
-                    if callable(set_elements) and isinstance(elements, dict):
-                        set_elements(elements)
+            self._rebuild_label_actor(entry, font_size)
 
         for entry in entries:
             actor = entry.get("actor") if isinstance(entry, dict) else None
@@ -893,6 +1373,37 @@ class _ShellPreviewRuntime(JsonEditorMixin):
             entry["base_size"] = base_size
             entry["hover_size"] = hover_size
             spec_entries.append(entry)
+            state_key = str(entry.get("config_path") or f"annotation:{spec_index}")
+            entry["ui_state_key"] = state_key
+            state = self._annotation_ui_state.setdefault(state_key, {"visible": True})
+            saved_point = state.get("point")
+            if isinstance(saved_point, (tuple, list)) and len(saved_point) == 3:
+                restored_point = tuple(float(value) for value in saved_point)
+                try:
+                    display_x, display_y, depth = self._world_to_display(
+                        renderer, restored_point
+                    )
+                    clamped_point = self._unproject_within_object_bounds(
+                        renderer,
+                        entry.get("object_bounds"),
+                        display_x,
+                        display_y,
+                        depth,
+                    )
+                    if clamped_point is not None:
+                        restored_point = clamped_point
+                except Exception:
+                    pass
+                entry["points"] = [restored_point]
+                state["point"] = restored_point
+                self._set_label_anchor(actor, entry["points"][0])
+            set_annotation_visibility = getattr(visualizer, "set_annotation_visibility", None)
+            if callable(set_annotation_visibility):
+                set_annotation_visibility(actor, state.get("visible", True))
+            else:
+                set_visibility = getattr(actor, "SetVisibility", None)
+                if callable(set_visibility):
+                    set_visibility(bool(state.get("visible", True)))
             _apply_size(spec_index, base_size)
 
         if not spec_entries:
@@ -900,13 +1411,13 @@ class _ShellPreviewRuntime(JsonEditorMixin):
 
         active_spec_index: int | None = None
 
-        def _estimate_label_bounds(entry: dict[str, Any], dx: float, dy: float) -> tuple[float, float, float, float]:
+        def _estimate_label_bounds(
+            entry: dict[str, Any], dx: float, dy: float
+        ) -> tuple[float, float, float, float]:
             labels = entry.get("labels") or []
             text = str(labels[0]) if labels else ""
             lines = text.splitlines() or [text]
             max_chars = max((len(line) for line in lines), default=1)
-
-            # Approximate VTK text bounds; labels are anchored near lower-left.
             font_size = int(entry.get("base_size", 8))
             if active_spec_index is not None and spec_entries[active_spec_index] is entry:
                 font_size = int(entry.get("hover_size", font_size))
@@ -927,13 +1438,9 @@ class _ShellPreviewRuntime(JsonEditorMixin):
                 points = entry.get("points") or []
                 if not points:
                     continue
-
                 anchor = points[0]
                 try:
-                    if len(anchor) >= 3:
-                        hover_coordinate.SetValue(float(anchor[0]), float(anchor[1]), float(anchor[2]))
-                    else:
-                        hover_coordinate.SetValue(float(anchor[0]), float(anchor[1]), 0.0)
+                    hover_coordinate.SetValue(float(anchor[0]), float(anchor[1]), float(anchor[2]))
                     dx, dy = hover_coordinate.GetComputedDisplayValue(renderer)
                 except Exception:
                     continue
@@ -948,14 +1455,52 @@ class _ShellPreviewRuntime(JsonEditorMixin):
                         new_spec_index = idx
                     continue
 
-                if new_spec_index is not None:
-                    continue
-
-                distance_sq = (float(dx) - x) ** 2 + (float(dy) - y) ** 2
-                if distance_sq <= best_anchor_distance_sq:
-                    best_anchor_distance_sq = distance_sq
-                    new_spec_index = idx
+                if new_spec_index is None:
+                    distance_sq = (float(dx) - x) ** 2 + (float(dy) - y) ** 2
+                    if distance_sq <= best_anchor_distance_sq:
+                        best_anchor_distance_sq = distance_sq
+                        new_spec_index = idx
             return new_spec_index
+
+        def _move_annotation(spec_index: int, x: float, y: float) -> None:
+            entry = spec_entries[spec_index]
+            points = entry.get("points") or []
+            if not points:
+                return
+            anchor = tuple(float(value) for value in points[0])
+            try:
+                _, _, depth = self._world_to_display(renderer, anchor)
+                world_point = self._unproject_within_object_bounds(
+                    renderer, entry.get("object_bounds"), x, y, depth
+                )
+            except Exception:
+                return
+            if world_point is None:
+                return
+            entry["points"] = [world_point, *points[1:]]
+            state = self._annotation_ui_state[entry["ui_state_key"]]
+            state["point"] = world_point
+            actor = entry.get("actor")
+            if actor is not None and not self._set_label_anchor(actor, world_point):
+                self._rebuild_label_actor(
+                    entry,
+                    int(entry.get("hover_size", 12))
+                    if active_spec_index == spec_index
+                    else int(entry.get("base_size", 8)),
+                )
+            try:
+                self.plotter.render()
+            except Exception:
+                pass
+
+        drag_state: dict[str, Any] | None = None
+        scene_press: tuple[Any, str] | None = None
+        def _drag_threshold() -> float:
+            try:
+                threshold = float(QtWidgets.QApplication.startDragDistance())
+                return threshold if threshold > 0 else 6.0
+            except Exception:
+                return 6.0
 
         def _on_mouse_move(caller: Any, event: Any) -> None:
             nonlocal active_spec_index
@@ -965,49 +1510,154 @@ class _ShellPreviewRuntime(JsonEditorMixin):
                 return
 
             new_spec_index = _annotation_at_position(float(x), float(y))
-
             if new_spec_index == active_spec_index:
                 return
-
             if active_spec_index is not None:
                 prev_entry = spec_entries[active_spec_index]
                 _apply_size(active_spec_index, int(prev_entry.get("base_size", 8)))
-
             if new_spec_index is not None:
                 next_entry = spec_entries[new_spec_index]
                 _apply_size(new_spec_index, int(next_entry.get("hover_size", 12)))
-
             active_spec_index = new_spec_index
-
-        def _on_left_button_press(caller: Any, event: Any) -> None:
-            try:
-                x, y = interactor.GetEventPosition()
-            except Exception:
-                return
-
-            spec_index = _annotation_at_position(float(x), float(y))
-            if spec_index is None:
-                return
-            config_path = spec_entries[spec_index].get("config_path")
-            editor = self._json_editor
-            reveal_path = editor.get("reveal_path") if isinstance(editor, dict) else None
-            if config_path and callable(reveal_path):
-                reveal_path(config_path)
 
         try:
             tag = interactor.AddObserver("MouseMoveEvent", _on_mouse_move)
         except Exception:
             return
-
-        try:
-            click_tag = interactor.AddObserver("LeftButtonPressEvent", _on_left_button_press)
-        except Exception:
-            click_tag = None
-
         self._hover_interactor = interactor
         self._hover_observer_tag = tag
-        self._annotation_click_observer_tag = click_tag
-        hover_installed = True
+
+        if QtWidgets is None or not isinstance(self.plotter, QtWidgets.QWidget):
+            return
+
+        runtime = self
+        widget = self.plotter
+        from sphinxsim.visualization.particle_visibility import widget_display_coords
+
+        def _display_coords(pos: Any) -> tuple[float, float] | None:
+            return widget_display_coords(
+                widget, getattr(runtime.plotter, "render_window", None), pos
+            )
+
+        def _preview_path_at(pos: Any) -> str | None:
+            coords = _display_coords(pos)
+            if coords is None:
+                return None
+            picker = vtk.vtkPropPicker()
+            if not picker.Pick(*coords, 0, renderer):
+                return None
+            actor = picker.GetActor()
+            get_address = getattr(actor, "GetAddressAsString", None)
+            if not callable(get_address):
+                return None
+            return pick_paths.get(get_address(""))
+
+        class PreviewInteractionFilter(QtCore.QObject):
+            def __init__(self) -> None:
+                super().__init__(widget)
+
+            def eventFilter(self, watched: Any, event: Any) -> bool:
+                nonlocal drag_state, scene_press
+                event_type = event.type()
+                if event_type == QtCore.QEvent.Type.MouseButtonPress:
+                    if event.button() == QtCore.Qt.MouseButton.LeftButton:
+                        scene_press = None
+                    coords = _display_coords(event.pos())
+                    if coords is None:
+                        return False
+                    x, y = coords
+                    if event.button() == QtCore.Qt.MouseButton.LeftButton:
+                        spec_index = _annotation_at_position(x, y)
+                        if spec_index is None:
+                            scene_path = _preview_path_at(event.pos())
+                            scene_press = (
+                                (event.pos(), scene_path)
+                                if scene_path is not None
+                                else None
+                            )
+                            return False
+                        scene_press = None
+                        point = tuple(float(value) for value in spec_entries[spec_index]["points"][0])
+                        try:
+                            anchor_x, anchor_y, _ = runtime._world_to_display(renderer, point)
+                        except Exception:
+                            return False
+                        drag_state = {
+                            "index": spec_index,
+                            "start_pos": event.pos(),
+                            "grab_offset": (anchor_x - x, anchor_y - y),
+                            "active": False,
+                        }
+                        return True
+                elif event_type == QtCore.QEvent.Type.MouseMove and drag_state is not None:
+                    if not drag_state["active"] and (
+                        event.pos() - drag_state["start_pos"]
+                    ).manhattanLength() > _drag_threshold():
+                        drag_state["active"] = True
+                    if drag_state["active"]:
+                        coords = _display_coords(event.pos())
+                        if coords is not None:
+                            x, y = coords
+                            offset_x, offset_y = drag_state["grab_offset"]
+                            _move_annotation(
+                                int(drag_state["index"]),
+                                x + offset_x,
+                                y + offset_y,
+                            )
+                    return True
+                elif event_type == QtCore.QEvent.Type.MouseButtonRelease:
+                    if event.button() == QtCore.Qt.MouseButton.LeftButton and drag_state is not None:
+                        scene_press = None
+                        state = drag_state
+                        drag_state = None
+                        distance = (
+                            event.pos() - state["start_pos"]
+                        ).manhattanLength()
+                        moved = state["active"] or distance > _drag_threshold()
+                        coords = _display_coords(event.pos())
+                        if moved and coords is not None:
+                            x, y = coords
+                            offset_x, offset_y = state["grab_offset"]
+                            _move_annotation(
+                                int(state["index"]),
+                                x + offset_x,
+                                y + offset_y,
+                            )
+                        elif not moved:
+                            entry = spec_entries[int(state["index"])]
+                            config_path = entry.get("config_path")
+                            editor = runtime._json_editor
+                            reveal_path = (
+                                editor.get("reveal_path")
+                                if isinstance(editor, dict)
+                                else None
+                            )
+                            if config_path and callable(reveal_path):
+                                reveal_path(config_path)
+                        return True
+                    if (
+                        event.button() == QtCore.Qt.MouseButton.LeftButton
+                        and scene_press is not None
+                    ):
+                        start_pos, start_path = scene_press
+                        scene_press = None
+                        if (
+                            start_path == _preview_path_at(event.pos())
+                            and (event.pos() - start_pos).manhattanLength()
+                            <= _drag_threshold()
+                        ):
+                            editor = runtime._json_editor
+                            reveal_path = (
+                                editor.get("reveal_path")
+                                if isinstance(editor, dict)
+                                else None
+                            )
+                            if callable(reveal_path):
+                                reveal_path(start_path)
+                return False
+
+        self._annotation_interaction_filter = PreviewInteractionFilter()
+        self.plotter.installEventFilter(self._annotation_interaction_filter)
 
     def _is_unchanged(
         self,
@@ -1034,6 +1684,12 @@ class _ShellPreviewRuntime(JsonEditorMixin):
     ) -> list[tuple[str, str, Callable[[], int], Callable[[], bool]]]:
         return [
             (
+                "preview",
+                "Preview",
+                self._preview_from_editor,
+                self._can_preview_config,
+            ),
+            (
                 "generate-particles",
                 "Generate particles",
                 self._generate_particles_from_editor,
@@ -1052,18 +1708,6 @@ class _ShellPreviewRuntime(JsonEditorMixin):
                 self.continue_to_run,
                 lambda: self._pending_simulation is not None
                 and self._pending_initialized,
-            ),
-            (
-                "replay-animation",
-                "Replay animation",
-                self.replay_animation,
-                lambda: self._animation_run_completed
-                and self._animation_output_dir is not None
-                and bool(self._animation_particle_body_names)
-                and not (
-                    self._live_run_thread is not None
-                    and self._live_run_thread.is_alive()
-                ),
             ),
         ]
 
@@ -1227,7 +1871,7 @@ class _ShellPreviewRuntime(JsonEditorMixin):
             QtWidgets.QMessageBox.warning(parent, "Cycles Render Error", str(exc))
             return 1
 
-    def _can_generate_particles(self) -> bool:
+    def _can_preview_config(self) -> bool:
         editor = self._json_editor
         get_config_path = editor.get("config_path") if isinstance(editor, dict) else None
         if not callable(get_config_path):
@@ -1236,6 +1880,32 @@ class _ShellPreviewRuntime(JsonEditorMixin):
             return Path(get_config_path()).is_file()
         except (OSError, TypeError, ValueError):
             return False
+
+    def _can_generate_particles(self) -> bool:
+        return self._can_preview_config()
+
+    def _preview_from_editor(self) -> int:
+        editor = self._json_editor
+        get_config_path = editor.get("config_path") if isinstance(editor, dict) else None
+        if not callable(get_config_path):
+            return 1
+        try:
+            config_path = Path(get_config_path())
+            config = SimulationConfig.model_validate_json(
+                config_path.read_text(encoding="utf-8")
+            )
+        except (OSError, TypeError, ValueError) as exc:
+            message = f"Could not load configuration for preview: {exc}"
+            status = editor.get("status")
+            if status is not None:
+                status.setText(message)
+            print(f"❌ {message}", file=sys.stderr)
+            return 1
+        return self.show_or_update(
+            config,
+            resolved_config_path=config_path,
+            with_particles=False,
+        )
 
     def _generate_particles_from_editor(self) -> int:
         editor = self._json_editor
@@ -1334,11 +2004,15 @@ class _ShellPreviewRuntime(JsonEditorMixin):
 
         from sphinxsim.visualization.preview import ConfigVisualizer
 
+        if self._preview_path != resolved_config_path:
+            self._preview_visibility = {}
+        self._preview_path = resolved_config_path
         visualizer = ConfigVisualizer(
             config,
             PROJECT_ROOT,
             config_path=resolved_config_path,
             off_screen=False,
+            visibility=self._preview_visibility,
         )
 
         ndim = visualizer._spatial_dim()
@@ -1436,17 +2110,10 @@ class _ShellPreviewRuntime(JsonEditorMixin):
                         self.plotter, self._particle_visibility
                     )
 
+            self._stop_live_refresh()
             if self._particle_time_display is not None:
                 self._particle_time_display.reset()
             self.plotter.clear()
-            editor = self._json_editor
-            set_preview_elements = (
-                editor.get("set_preview_elements")
-                if isinstance(editor, dict)
-                else None
-            )
-            if callable(set_preview_elements):
-                set_preview_elements({})
             configure_layout = getattr(visualizer, "_configure_layout", None)
             if configure_layout is not None:
                 configure_layout(self.plotter)
@@ -1454,6 +2121,8 @@ class _ShellPreviewRuntime(JsonEditorMixin):
             if draw_sidebar is not None:
                 draw_sidebar(self.plotter)
             visualizer._populate_plotter(self.plotter, vtp_dir, latest_particle_vtps)
+            self._preview_visualizer = visualizer
+            visualizer.install_visibility_controls(self.plotter)
             if self._particle_visibility is not None:
                 config_signature = json.dumps(
                     config.model_dump(exclude_none=True), sort_keys=True
@@ -1469,6 +2138,8 @@ class _ShellPreviewRuntime(JsonEditorMixin):
                 self._particle_visibility.set_scene(
                     ("preview", self._particle_scene_generation), config, visualizer.legend_actor
                 )
+                self._particle_visibility.shape_visibility = self._preview_visibility
+                visualizer.particle_visibility = self._particle_visibility
                 for body_name in sorted(latest_particle_vtps):
                     actor = self.plotter.renderer.actors.get(f"particle-preview-{body_name}")
                     if actor is not None:
@@ -1515,8 +2186,6 @@ class _ShellPreviewRuntime(JsonEditorMixin):
             self.plotter.show_grid(font_size=10, color=(0.25, 0.25, 0.25), bold=False)
 
             self._install_annotation_hover(visualizer)
-            if callable(set_preview_elements):
-                set_preview_elements(visualizer.preview_element_actors)
 
             if not self._using_background_plotter:
                 try:

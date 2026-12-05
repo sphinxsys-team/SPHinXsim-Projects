@@ -1,7 +1,7 @@
 """Qt editor boundary tests plus opt-in real rendering and process tests.
 
 The editor tests use a real QMainWindow and native property editor with a
-renderer facade except for the opt-in real-label rendering test.
+renderer facade. Opt-in tests below exercise real native rendering and process boundaries.
 """
 import base64
 import json
@@ -103,10 +103,10 @@ def test_simulation_properties_simulation_menu_runs_registered_controls(editor):
     calls = []
     hooks["set_simulation_actions"](
         [
+            ("preview", "Preview", lambda: calls.append("preview"), lambda: True),
             ("generate-particles", "Generate particles", lambda: calls.append("generate"), lambda: True),
             ("initialize-simulation", "Initialize simulation", lambda: calls.append("initialize"), lambda: False),
             ("continue-to-run", "Continue to run", lambda: calls.append("continue"), lambda: True),
-            ("replay-animation", "Replay animation", lambda: calls.append("replay"), lambda: True),
         ]
     )
     dock = hooks["dock"]
@@ -126,20 +126,23 @@ def test_simulation_properties_simulation_menu_runs_registered_controls(editor):
     assert menu is not None
     assert menu.parentWidget() is runtime.plotter.app_window
     assert [action.text() for action in menu.actions()] == [
+        "Preview",
         "Generate particles",
         "Initialize simulation",
         "Continue to run",
-        "Replay animation",
     ]
-    assert [action.isEnabled() for action in menu.actions()] == [True, False, True, True]
+    assert [action.isEnabled() for action in menu.actions()] == [True, True, False, True]
     menu.actions()[0].trigger()
-    assert calls == ["generate"]
+    assert calls == ["preview"]
     menu.hide()
 
 
 def test_shell_preview_simulation_menu_maps_to_lifecycle(editor, monkeypatch):
     app, runtime, _, _ = editor
     calls = []
+    monkeypatch.setattr(
+        runtime, "_preview_from_editor", lambda: calls.append("preview")
+    )
     monkeypatch.setattr(
         runtime, "_generate_particles_from_editor", lambda: calls.append("generate")
     )
@@ -150,9 +153,6 @@ def test_shell_preview_simulation_menu_maps_to_lifecycle(editor, monkeypatch):
     monkeypatch.setattr(runtime, "replay_animation", lambda: calls.append("replay"))
     runtime._pending_simulation = object()
     runtime._pending_initialized = True
-    runtime._animation_run_completed = True
-    runtime._animation_output_dir = Path(".")
-    runtime._animation_particle_body_names = {"body"}
     runtime._json_editor["set_simulation_actions"](
         runtime._simulation_properties_actions()
     )
@@ -165,12 +165,38 @@ def test_shell_preview_simulation_menu_maps_to_lifecycle(editor, monkeypatch):
         QtWidgets.QMenu, "sphinxsim-simulation-properties-menu"
     )
     assert menu is not None
-    assert [action.isEnabled() for action in menu.actions()] == [True, False, True, True]
+    assert [action.text() for action in menu.actions()] == [
+        "Preview",
+        "Generate particles",
+        "Initialize simulation",
+        "Continue to run",
+    ]
+    assert [action.isEnabled() for action in menu.actions()] == [True, True, False, True]
     for action in menu.actions():
         action.trigger()
 
-    assert calls == ["generate", "continue", "replay"]
+    assert calls == ["preview", "generate", "continue"]
     menu.hide()
+
+
+def test_simulation_menu_preview_reloads_config_and_updates_scene(editor, monkeypatch):
+    _, runtime, _, path = editor
+    calls = []
+    monkeypatch.setattr(
+        runtime,
+        "show_or_update",
+        lambda config, **kwargs: calls.append((config, kwargs)) or 0,
+    )
+
+    assert runtime._preview_from_editor() == 0
+
+    assert len(calls) == 1
+    config, kwargs = calls[0]
+    assert config == SimulationConfig.model_validate_json(path.read_text())
+    assert kwargs == {
+        "resolved_config_path": path,
+        "with_particles": False,
+    }
 
 
 def test_clipboard_changes_do_not_update_a_destroyed_editor_tree(editor, monkeypatch):
@@ -211,32 +237,12 @@ def test_annotation_reveal_expands_selects_and_filters_json_path(editor):
     assert filter_box.text() == ""
 
 
-def test_json_context_menu_toggles_matching_preview_elements(editor):
+def test_json_context_menu_omits_preview_visibility_actions(editor):
     app, runtime, _, _ = editor
     app.processEvents()
     hooks = runtime._json_editor
     tree = hooks["tree"]
 
-    class Actor:
-        def __init__(self):
-            self.visible = True
-
-        def GetVisibility(self):
-            return self.visible
-
-        def SetVisibility(self, visible):
-            self.visible = bool(visible)
-
-    annotation = Actor()
-    visualization = Actor()
-    hooks["set_preview_elements"](
-        {
-            "gravity": {
-                "annotation": [annotation],
-                "visualization": [visualization],
-            }
-        }
-    )
     gravity_item = next(
         item for item in _tree_items(tree)
         if item.data(0, QtCore.Qt.ItemDataRole.UserRole) == "gravity"
@@ -247,23 +253,19 @@ def test_json_context_menu_toggles_matching_preview_elements(editor):
     )
     app.processEvents()
 
-    annotation_action = tree.findChild(
+    context_menu = tree.findChild(
+        QtWidgets.QMenu, "sphinxsim-json-editor-list-context-menu"
+    )
+    assert context_menu is not None
+    assert context_menu.findChild(
         QtGui.QAction, "sphinxsim-json-editor-show-annotation"
-    )
-    visualization_action = tree.findChild(
+    ) is None
+    assert context_menu.findChild(
         QtGui.QAction, "sphinxsim-json-editor-show-visualization"
-    )
-    assert annotation_action.isEnabled() and annotation_action.isChecked()
-    assert visualization_action.isEnabled() and visualization_action.isChecked()
-
-    annotation_action.trigger()
-    app.processEvents()
-    assert not annotation.visible
-    assert visualization.visible
-
-    visualization_action.trigger()
-    app.processEvents()
-    assert not visualization.visible
+    ) is None
+    assert context_menu.findChild(
+        QtGui.QAction, "sphinxsim-json-editor-value-copy"
+    ) is not None
 
     spacing_item = next(
         item for item in _tree_items(tree)
@@ -274,18 +276,14 @@ def test_json_context_menu_toggles_matching_preview_elements(editor):
         tree.visualItemRect(spacing_item).center()
     )
     app.processEvents()
-    assert not annotation_action.isEnabled()
-    assert not visualization_action.isEnabled()
-    tree.findChild(
-        QtWidgets.QMenu, "sphinxsim-json-editor-list-context-menu"
-    ).hide()
+    context_menu.hide()
 
 
 @pytest.mark.skipif(
     os.environ.get("SPHINXSIM_DESKTOP_TESTS") != "1",
     reason="Real rendering requires a display; Linux CI runs this under Xvfb",
 )
-def test_annotation_toggle_tracks_real_label_during_hover(editor):
+def test_preview_click_reveals_shape_and_box_with_annotation_hover_drag(editor):
     pv = pytest.importorskip("pyvista")
     vtk = pytest.importorskip("vtk")
     app, runtime, _, _ = editor
@@ -312,13 +310,21 @@ def test_annotation_toggle_tracks_real_label_during_hover(editor):
             self.observers[event](self, event)
 
     interactor = Interactor()
-    runtime.plotter = SimpleNamespace(
-        renderer=plotter.renderer,
-        iren=SimpleNamespace(interactor=interactor),
-        add_point_labels=plotter.add_point_labels,
-        remove_actor=plotter.remove_actor,
-        render=plotter.render,
+    shape_actor = plotter.add_mesh(
+        pv.Box(bounds=(-1.0, 1.0, -1.0, 1.0, -1.0, 1.0)), opacity=0.05
     )
+    oriented_box_actor = plotter.add_mesh(
+        pv.Box(bounds=(1.5, 2.5, -0.5, 0.5, -0.5, 0.5)), opacity=0.5
+    )
+    runtime.plotter = QtWidgets.QWidget()
+    runtime.plotter.resize(400, 400)
+    runtime.plotter.renderer = plotter.renderer
+    runtime.plotter.render_window = plotter.render_window
+    runtime.plotter.iren = SimpleNamespace(interactor=interactor)
+    runtime.plotter.add_point_labels = plotter.add_point_labels
+    runtime.plotter.remove_actor = plotter.remove_actor
+    runtime.plotter.render = plotter.render
+    runtime.plotter.show()
     try:
         actor = plotter.add_point_labels(
             [(0.0, 0.0, 0.0)], ["Gravity"], point_size=0, font_size=10,
@@ -332,12 +338,16 @@ def test_annotation_toggle_tracks_real_label_during_hover(editor):
             "labels": ["Gravity"],
             "text_color": "white",
             "config_path": "gravity",
+            "object_bounds": (-1.0, 1.0, -1.0, 1.0, -1.0, 1.0),
         }
         visualizer = SimpleNamespace(
             annotation_label_actors=[entry],
-            preview_element_actors={"gravity": {"annotation": [actor]}},
+            preview_pick_paths={
+                shape_actor.GetAddressAsString(""): "geometries.shapes.0",
+                oriented_box_actor.GetAddressAsString(""):
+                    "geometries.oriented_boxes.0",
+            },
         )
-        hooks["set_preview_elements"](visualizer.preview_element_actors)
         runtime._install_annotation_hover(visualizer)
         assert entry["actor"] is actor
         assert any(value is actor for value in plotter.renderer.actors.values())
@@ -357,33 +367,114 @@ def test_annotation_toggle_tracks_real_label_during_hover(editor):
         tree.scrollToItem(gravity_item)
         tree.customContextMenuRequested.emit(tree.visualItemRect(gravity_item).center())
         app.processEvents()
-        action = hooks["preview_actions"]["annotation"]
-        assert action.isEnabled() and action.isChecked()
-        shown_image = plotter.screenshot(return_img=True)
-        action.trigger()
-        assert not actor.GetVisibility()
-        hidden_image = plotter.screenshot(return_img=True)
-        assert (shown_image != hidden_image).any()
+        assert "preview_actions" not in hooks
+        def widget_position(display_position):
+            width, height = plotter.render_window.GetSize()
+            return QtCore.QPoint(
+                round(display_position[0] * runtime.plotter.width() / width),
+                round(runtime.plotter.height() - display_position[1] * runtime.plotter.height() / height),
+            )
+
+        annotation_position = widget_position(interactor.position)
+        QtTest.QTest.mouseClick(
+            runtime.plotter,
+            QtCore.Qt.MouseButton.RightButton,
+            pos=annotation_position,
+        )
+        app.processEvents()
+        assert actor.GetVisibility()
+        assert not hasattr(runtime, "_annotation_context_menu")
 
         revealed = []
-        hooks["reveal_path"] = revealed.append
-        interactor.trigger("MouseMoveEvent")
-        interactor.trigger("LeftButtonPressEvent")
-        assert not actor.GetVisibility()
-        assert revealed == []
+        reveal_editor_path = hooks["reveal_path"]
 
-        action.trigger()
-        assert actor.GetVisibility()
-        assert (plotter.screenshot(return_img=True) != hidden_image).any()
+        def reveal_path(path):
+            revealed.append(path)
+            if path == "geometries.shapes.0":
+                shape_item = next(
+                    item
+                    for item in _tree_items(tree)
+                    if item.data(0, QtCore.Qt.ItemDataRole.UserRole) == path
+                )
+                shape_item.parent().setExpanded(False)
+                assert not shape_item.parent().isExpanded()
+                assert reveal_editor_path(path)
+                assert shape_item.parent().isExpanded()
+
+        hooks["reveal_path"] = reveal_path
         interactor.trigger("MouseMoveEvent")
-        interactor.trigger("LeftButtonPressEvent")
+        QtTest.QTest.mouseClick(
+            runtime.plotter,
+            QtCore.Qt.MouseButton.LeftButton,
+            pos=annotation_position,
+        )
+        assert actor.GetVisibility()
         assert revealed == ["gravity"]
+
+        def click_preview_actor(target_actor, config_path):
+            picker = vtk.vtkPropPicker()
+            width, height = plotter.render_window.GetSize()
+            position = next(
+                (
+                    QtCore.QPoint(x, height - y)
+                    for y in range(10, height, 10)
+                    for x in range(10, width, 10)
+                    if (
+                        picker.Pick(x, y, 0, plotter.renderer)
+                        and picker.GetActor() is not None
+                        and picker.GetActor().GetAddressAsString("")
+                        == target_actor.GetAddressAsString("")
+                        and (
+                            QtCore.QPoint(x, height - y) - annotation_position
+                        ).manhattanLength() > 30
+                    )
+                ),
+                None,
+            )
+            assert position is not None, f"Could not find clickable actor for {config_path}"
+            QtTest.QTest.mouseClick(
+                runtime.plotter,
+                QtCore.Qt.MouseButton.LeftButton,
+                pos=position,
+            )
+            assert revealed[-1] == config_path
+
+        click_preview_actor(shape_actor, "geometries.shapes.0")
+        click_preview_actor(oriented_box_actor, "geometries.oriented_boxes.0")
+
+        coordinate.SetValue(0.0, 0.0, 0.0)
+        drag_start = coordinate.GetComputedDisplayValue(plotter.renderer)
+        coordinate.SetValue(0.5, 0.5, 0.0)
+        drag_end = coordinate.GetComputedDisplayValue(plotter.renderer)
+        QtTest.QTest.mousePress(
+            runtime.plotter,
+            QtCore.Qt.MouseButton.LeftButton,
+            pos=widget_position(drag_start),
+        )
+        QtTest.QTest.mouseMove(runtime.plotter, widget_position(drag_end))
+        QtTest.QTest.mouseRelease(
+            runtime.plotter,
+            QtCore.Qt.MouseButton.LeftButton,
+            pos=widget_position(drag_end),
+        )
+        app.processEvents()
+        moved_point = tuple(entry["points"][0])
+        assert moved_point != (0.0, 0.0, 0.0)
+        assert runtime._annotation_ui_state["gravity"]["point"] == moved_point
+
+        coordinate.SetValue(*moved_point)
+        assert coordinate.GetComputedDisplayValue(plotter.renderer) == pytest.approx(drag_end)
+        QtTest.QTest.mouseMove(runtime.plotter, QtCore.QPoint(1, 1))
+        assert tuple(entry["points"][0]) == moved_point
     finally:
         runtime._remove_hover_observer()
+        runtime.plotter.close()
         plotter.close()
 
 
-def test_desktop_result_binds_new_annotation_actors(editor, tmp_path, monkeypatch):
+def test_desktop_result_keeps_annotation_without_editor_visibility_toggle(
+    editor, tmp_path, monkeypatch
+):
     pytest.importorskip("pyvista")
     app, runtime, session, path = editor
     work = tmp_path / "job"
@@ -412,8 +503,11 @@ def test_desktop_result_binds_new_annotation_actors(editor, tmp_path, monkeypatc
     actor = Actor()
 
     class Visualizer:
+        def install_visibility_controls(self, plotter):
+            pass
+
         def __init__(self, *args, **kwargs):
-            self.preview_element_actors = {"gravity": {"annotation": [actor]}}
+            pass
 
         def _populate_plotter(self, *args):
             pass
@@ -437,10 +531,8 @@ def test_desktop_result_binds_new_annotation_actors(editor, tmp_path, monkeypatc
     hooks = runtime._json_editor
     assert hooks["reveal_path"]("gravity")
     app.processEvents()
-    action = hooks["preview_actions"]["annotation"]
-    assert action.isEnabled() and action.isChecked()
-    action.trigger()
-    assert not actor.visible
+    assert "preview_actions" not in hooks
+    assert actor.visible
 
 
 def test_list_context_menu_adds_to_the_right_clicked_list(editor):
@@ -855,6 +947,38 @@ def test_setting_header_menu_expands_and_collapses_tree(editor):
     menu.hide()
 
 
+def test_setting_header_menu_adds_a_missing_root_property(editor):
+    app, runtime, _, _ = editor
+    app.processEvents()
+    hooks = runtime._json_editor
+    tree = hooks["tree"]
+    header = tree.header()
+    menu = hooks["settings_menu"]
+    property_menu = hooks["settings_property_menu"]
+    assert "restart" not in hooks["payload"]()
+
+    position = QtCore.QPoint(
+        header.sectionViewportPosition(0) + 10,
+        header.viewport().height() // 2,
+    )
+    QtTest.QTest.mouseClick(
+        header.viewport(), QtCore.Qt.MouseButton.LeftButton, pos=position
+    )
+    app.processEvents()
+
+    assert property_menu.menuAction().isEnabled()
+    restart_action = next(
+        action for action in property_menu.actions() if action.data() == "restart"
+    )
+    restart_action.trigger()
+    app.processEvents()
+
+    assert hooks["payload"]()["restart"]["restore_step"] == 1
+    assert hooks["is_dirty"]()
+    hooks["validate"]()
+    menu.hide()
+
+
 def _tree_items(tree):
     iterator = QtWidgets.QTreeWidgetItemIterator(tree)
     while iterator.value():
@@ -882,6 +1006,35 @@ def test_human_edits_invalidate_old_commands_and_native_save_really_persists(edi
         "automation_id": "turn-2", "configuration": payload, "expected_hash": current["saved_hash"]})
     assert result["configuration"]["geometries"]["global_resolution"]["particle_spacing"] == .07
     assert json.loads(path.read_text())["geometries"]["global_resolution"]["particle_spacing"] == .07
+
+
+def test_native_offset_editor_saves_numbers_and_boundary_without_overwriting_invalid_input(editor):
+    app, runtime, session, path = editor
+    payload = json.loads(path.read_text())
+    shapes = payload["geometries"]["shapes"]
+    shapes.append({"name": "Offset", "type": "extrude_shape", "original": shapes[0]["name"], "thickness": "boundary"})
+    config = SimulationConfig(**payload)
+    session.save(path, config)
+    runtime._json_editor["refresh"](config, path, False)
+    for text, expected in [("-0.2", -.2), ("boundary", "boundary"), ("true", "boundary")]:
+        tree = runtime._json_editor["tree"]
+        iterator = QtWidgets.QTreeWidgetItemIterator(tree)
+        field = None
+        while iterator.value():
+            item = iterator.value()
+            if item.data(0, QtCore.Qt.ItemDataRole.UserRole) == f"geometries.shapes.{len(shapes) - 1}.thickness":
+                tree.scrollToItem(item)
+                field = tree.itemWidget(item, 1)
+                break
+            iterator += 1
+        assert field is not None
+        field.setFocus()
+        QtTest.QTest.keySequence(field, QtGui.QKeySequence.StandardKey.SelectAll)
+        QtTest.QTest.keyClicks(field, text)
+        QtTest.QTest.keySequence(field, QtGui.QKeySequence.StandardKey.Save)
+        app.processEvents()
+        assert json.loads(path.read_text())["geometries"]["shapes"][-1]["thickness"] == expected
+    assert runtime._json_editor["is_dirty"]()
 
 
 def test_stopping_an_automation_does_not_cancel_jobs_or_prevent_human_editing(editor):
@@ -982,3 +1135,112 @@ def test_real_native_desktop_process_renders_verified_geometry_and_captures_png(
     finally:
         process.terminate()
         process.wait(timeout=10)
+
+
+def test_native_visibility_controls_hide_regions_and_labels_and_preserve_refresh(tmp_path, monkeypatch):
+    if os.environ.get("SPHINXSIM_DESKTOP_TESTS") != "1":
+        pytest.skip("Set SPHINXSIM_DESKTOP_TESTS=1 with a working Qt/OpenGL display")
+    pytest.importorskip("pyvista")
+    pytest.importorskip("PySide6")
+    from qtpy import QtCore, QtGui, QtTest, QtWidgets
+    import numpy as np
+    from sphinxsim import cli
+    from sphinxsim.bindings.loader import load_sphinxsys_core_nd
+    load_sphinxsys_core_nd(2)
+    from sphinxsim.config.schemas import SimulationConfig
+    monkeypatch.setattr(cli, "PROJECT_ROOT", tmp_path)
+    payload = json.loads((Path(__file__).parents[2] / "examples/surface_visualization/hollow-box.json").read_text())
+    for shape in payload["geometries"]["shapes"]:
+        for bound in ("lower_bound", "upper_bound"):
+            if bound in shape:
+                shape[bound] = shape[bound][:2]
+    region = payload["geometries"]["oriented_boxes"][0]
+    region["half_size"] = region["half_size"][:2]
+    region["transform"]["translation"] = region["transform"]["translation"][:2]
+    region["transform"].pop("rotation_axis")
+    payload["gravity"] = [0., -9.81]
+    payload["geometries"]["shapes"] += [
+        {"name": "Crossing", "type": "bounding_box", "lower_bound": [1., 1.], "upper_bound": [3., 3.]},
+        {"name": "Unavailable", "type": "complex_shape", "sub_shapes": ["Outer", "Crossing"], "operations": ["union", "subtraction"]},
+        {"name": "Empty", "type": "complex_shape", "sub_shapes": ["Inner", "Outer"], "operations": ["union", "subtraction"]},
+        {"name": "Offset", "type": "extrude_shape", "original": "Outer", "thickness": .1},
+    ]
+    config = SimulationConfig(**payload)
+    path = tmp_path / "config.json"
+    saved = config.model_dump_json(exclude_none=True)
+    path.write_text(saved)
+    runtime = cli._ShellPreviewRuntime()
+    try:
+        assert runtime.show_or_update(config, resolved_config_path=path, with_particles=False) == 0
+        plotter = runtime.plotter
+        visualizer = runtime._preview_visualizer
+        app = QtWidgets.QApplication.instance()
+        app.processEvents()
+        assert plotter.app_window.findChild(QtWidgets.QDockWidget, "sphinxsim-visibility") is None
+        # A visible auxiliary shape must explain why no mesh is drawn, rather
+        # than making unsupported output indistinguishable from an empty result.
+        assert "surface unavailable" in visualizer._visibility_items["shape:Unavailable"]
+
+        def toggle(key):
+            event_filter = runtime._preview_visualizer._visibility_filter
+            position = next(
+                (
+                    QtCore.QPoint(x, y)
+                    for y in range(20, plotter.height(), 80)
+                    for x in range(20, plotter.width(), 80)
+                    if event_filter._view_is_empty(QtCore.QPoint(x, y))
+                ),
+                None,
+            )
+            assert position is not None, "Could not find an empty point in the preview"
+            QtTest.QTest.mouseClick(
+                plotter, QtCore.Qt.MouseButton.RightButton, pos=position
+            )
+            app.processEvents()
+            menu = event_filter.menu
+            assert menu is not None and menu.isVisible()
+            assert menu.parentWidget() is plotter.app_window
+            action = menu.findChild(QtGui.QAction, "sphinxsim-visibility-" + key)
+            assert action is not None
+            action.trigger()
+            app.processEvents()
+
+        key = "box:InspectionRegion"
+        toggle(key)
+        actors = [actor for actor, keys in visualizer._visibility_actors if key in keys]
+        assert len(actors) >= 2  # Region surface and its annotation disappear together.
+        assert not any(actor.GetVisibility() for actor in actors)
+        toggle("shape:Wall")
+        wall_actors = [actor for actor, keys in visualizer._visibility_actors if "shape:Wall" in keys]
+        assert wall_actors and not any(actor.GetVisibility() for actor in wall_actors)
+        plotter.camera.azimuth += 25
+        camera = np.array(list(plotter.camera_position))
+        assert runtime.show_or_update(config, resolved_config_path=path, with_particles=False, force=True) == 0
+        refreshed = runtime._preview_visualizer
+        for hidden in (key, "shape:Wall"):
+            assert not any(actor.GetVisibility() for actor, keys in refreshed._visibility_actors if hidden in keys)
+        np.testing.assert_allclose(list(plotter.camera_position), camera)
+        assert path.read_text() == saved
+        toggle(key)
+        assert all(actor.GetVisibility() for actor, keys in refreshed._visibility_actors if key in keys)
+        assert not any(actor.GetVisibility() for actor, keys in refreshed._visibility_actors if "shape:Wall" in keys)
+        # The desktop's verified-job path must consume the same representation
+        # metadata and visibility choices as a direct shell preview.
+        session = Session(tmp_path, "config.json", runtime)
+        observed = session.status()
+        session.handle({"operation": "preview", "instance_id": observed["instance_id"], "version": observed["version"],
+                        "expected_hash": observed["saved_hash"], "automation_id": "surface-test", "submission_id": str(uuid.uuid4())})
+        deadline = time.monotonic() + 30
+        while session.manifest is None and time.monotonic() < deadline:
+            session.refresh_result()
+            app.processEvents()
+            time.sleep(.05)
+        assert session.manifest is not None, session.jobs.status(session.reference["job_id"])
+        verified = runtime._preview_visualizer
+        assert verified._surface_representations["Wall"]["representation"] == "actual"
+        np.testing.assert_allclose(list(plotter.camera_position), camera)
+        assert not any(actor.GetVisibility() for actor, keys in verified._visibility_actors if "shape:Wall" in keys)
+        toggle("shape:Wall")
+        assert all(actor.GetVisibility() for actor, keys in verified._visibility_actors if "shape:Wall" in keys)
+    finally:
+        runtime.close()

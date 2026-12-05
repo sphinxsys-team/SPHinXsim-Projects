@@ -12,6 +12,7 @@ from typing import Any, Callable, Literal, Union, get_args, get_origin
 
 from pydantic import BaseModel, TypeAdapter, ValidationError
 
+from sphinxsim.config.migrations import migrate_legacy_configuration
 from sphinxsim.config.schemas import SimulationConfig
 from sphinxsim.json_editor.json_format import (
     format_json_like_source,
@@ -30,6 +31,13 @@ from sphinxsim.json_editor.model import (
 from sphinxsim.llm.common import dump_simulation_config_json
 
 from qtpy import QtCore, QtGui, QtWidgets
+
+
+def _read_editor_source(path: Path) -> str:
+    source = path.read_text(encoding="utf-8")
+    payload = json.loads(source)
+    current = migrate_legacy_configuration(payload)
+    return format_json_like_source(current, source, path) if current != payload else source
 
 
 class _ClipboardUpdateReceiver(QtCore.QObject):
@@ -729,7 +737,6 @@ class JsonEditorMixin:
             "expanded_paths": set(),
             "item_paths": {},
             "list_paths": set(),
-            "preview_elements": {},
         }
         context_menu = QtWidgets.QMenu(tree)
         context_menu.setObjectName("sphinxsim-json-editor-list-context-menu")
@@ -767,14 +774,6 @@ class JsonEditorMixin:
             action.setObjectName(f"sphinxsim-json-editor-list-{operation}")
             context_actions[operation] = action
         context_menu.addSeparator()
-        preview_actions = {
-            "annotation": context_menu.addAction("Show annotation"),
-            "visualization": context_menu.addAction("Show visualization"),
-        }
-        for kind, action in preview_actions.items():
-            action.setObjectName(f"sphinxsim-json-editor-show-{kind}")
-            action.setCheckable(True)
-            action.setEnabled(False)
         property_menu = context_menu.addMenu("Add property")
         property_menu.setObjectName("sphinxsim-json-editor-add-property-menu")
         variant_menu = context_menu.addMenu("Add as")
@@ -786,6 +785,10 @@ class JsonEditorMixin:
         settings_menu = QtWidgets.QMenu(tree.header())
         settings_menu.setObjectName("sphinxsim-json-editor-settings-menu")
         settings_menu.setStyleSheet(context_menu.styleSheet())
+        settings_property_menu = settings_menu.addMenu("Add Property")
+        settings_property_menu.setObjectName(
+            "sphinxsim-json-editor-add-root-property-menu"
+        )
         settings_actions = {
             operation: settings_menu.addAction(label)
             for operation, label in (
@@ -1064,7 +1067,7 @@ class JsonEditorMixin:
             for index in range(tree.topLevelItemCount()):
                 visit(tree.topLevelItem(index))
 
-        def _field_value(original_value: Any, widget: Any) -> Any:
+        def _field_value(original_value: Any, widget: Any, path: tuple) -> Any:
             if isinstance(original_value, bool):
                 raw = widget.isChecked()
             elif isinstance(original_value, str):
@@ -1077,7 +1080,7 @@ class JsonEditorMixin:
                 raw = widget.text()
             else:
                 raw = widget.text()
-            return parse_field_value(original_value, raw)
+            return parse_field_value(original_value, raw, path)
 
         def _field_at_path(path: tuple[Any, ...]) -> tuple[Any, Any, Any] | None:
             for field_path, original_value, widget, item in editor_state["fields"]:
@@ -1094,7 +1097,7 @@ class JsonEditorMixin:
         def collect_payload() -> dict[str, Any]:
             payload = editor_state["payload"]
             for path, original_value, widget, _ in editor_state["fields"]:
-                value = _field_value(original_value, widget)
+                value = _field_value(original_value, widget, path)
                 set_value_at_path(payload, path, value)
             return payload
 
@@ -1107,7 +1110,7 @@ class JsonEditorMixin:
             try:
                 collect_payload()
                 value = (
-                    _field_value(field[0], field[1])
+                    _field_value(field[0], field[1], path)
                     if field is not None
                     else copy.deepcopy(_payload_at(path))
                 )
@@ -1217,9 +1220,9 @@ class JsonEditorMixin:
                 return
             active_config_path = editor_state["config_path"]
             try:
-                source = active_config_path.read_text(encoding="utf-8")
+                source = _read_editor_source(active_config_path)
                 SimulationConfig(**json.loads(source))
-            except (OSError, ValidationError, json.JSONDecodeError) as exc:
+            except (OSError, ValueError) as exc:
                 status.setText(f"Could not reload configuration: {exc}")
                 return
             editor_state["expanded_paths"] = set()
@@ -1322,44 +1325,6 @@ class JsonEditorMixin:
             tree.scrollToItem(item)
             return True
 
-        def set_preview_elements(
-            elements: dict[str, dict[str, list[Any]]]
-        ) -> None:
-            editor_state["preview_elements"] = elements
-            update_preview_actions()
-
-        def update_preview_actions() -> None:
-            item = tree.currentItem()
-            path = editor_state["item_paths"].get(id(item)) if item is not None else None
-            path_key = ".".join(str(part) for part in path) if path is not None else ""
-            elements = editor_state["preview_elements"].get(path_key, {})
-            for kind, action in preview_actions.items():
-                actors = elements.get(kind, [])
-                action.setEnabled(bool(actors))
-                if actors:
-                    action.setChecked(
-                        all(
-                            not callable(getattr(actor, "GetVisibility", None))
-                            or bool(actor.GetVisibility())
-                            for actor in actors
-                        )
-                    )
-
-        def toggle_preview_element(kind: str, visible: bool) -> None:
-            item = tree.currentItem()
-            path = editor_state["item_paths"].get(id(item)) if item is not None else None
-            if path is None:
-                return
-            path_key = ".".join(str(part) for part in path)
-            actors = editor_state["preview_elements"].get(path_key, {}).get(kind, [])
-            if not actors:
-                return
-            for actor in actors:
-                actor.SetVisibility(visible)
-            render = getattr(self.plotter, "render", None)
-            if callable(render):
-                render()
-
         def _refresh_after_structural_edit(
             additional_expanded_paths: set[str]
         ) -> None:
@@ -1434,7 +1399,6 @@ class JsonEditorMixin:
                     context_actions["down"].setEnabled(False)
             else:
                 context_actions["down"].setEnabled(False)
-            update_preview_actions()
 
         def edit_array(operation: str, variant: str | None = None) -> None:
             item = tree.currentItem()
@@ -1548,6 +1512,21 @@ class JsonEditorMixin:
                 bool(editor_state["dirty"] or editor_state["undo_stack"])
             )
             settings_actions["reload"].setEnabled(True)
+            settings_property_menu.clear()
+            missing_root_fields = [
+                name
+                for name in SimulationConfig.model_fields
+                if name not in editor_state["payload"]
+            ]
+            for name in missing_root_fields:
+                action = settings_property_menu.addAction(_display_label(name))
+                action.setData(name)
+                action.triggered.connect(
+                    lambda _checked=False, field_name=name: add_property(
+                        (), field_name
+                    )
+                )
+            settings_property_menu.menuAction().setEnabled(bool(missing_root_fields))
 
         def apply_changes() -> None:
             active_config_path = editor_state["config_path"]
@@ -1643,12 +1622,6 @@ class JsonEditorMixin:
                     selected_operation
                 )
             )
-        for kind, action in preview_actions.items():
-            action.triggered.connect(
-                lambda visible, selected_kind=kind: toggle_preview_element(
-                    selected_kind, visible
-                )
-            )
         value_actions["copy"].triggered.connect(copy_field_value)
         value_actions["paste"].triggered.connect(paste_field_value)
         remove_property_action.triggered.connect(remove_property)
@@ -1684,9 +1657,8 @@ class JsonEditorMixin:
                 return False
 
             try:
-                current_json = current_config_path.read_text(encoding="utf-8")
-                json.loads(current_json)
-            except (OSError, json.JSONDecodeError) as exc:
+                current_json = _read_editor_source(current_config_path)
+            except (OSError, ValueError) as exc:
                 status.setText(f"Could not load editor config {current_config_path.name}: {exc}")
                 return False
 
@@ -1757,15 +1729,14 @@ class JsonEditorMixin:
             "mark_saved": mark_editor_saved,
             "discard": lambda: populate_editor(editor_state["original_json"], reset_history=True),
             "reveal_path": reveal_path,
-            "set_preview_elements": set_preview_elements,
             "context_actions": context_actions,
-            "preview_actions": preview_actions,
             "value_actions": value_actions,
             "remove_property_action": remove_property_action,
             "property_menu": property_menu,
             "variant_menu": variant_menu,
             "settings_actions": settings_actions,
             "settings_menu": settings_menu,
+            "settings_property_menu": settings_property_menu,
             "set_simulation_actions": dock.set_simulation_actions,
             "set_render_actions": dock.set_render_actions,
             "config_path": lambda: editor_state["config_path"],
@@ -2043,7 +2014,7 @@ class JsonPropertyEditor(QtWidgets.QWidget):
             else widget.text()
         )
         try:
-            value = parse_field_value(original, raw)
+            value = parse_field_value(original, raw, path)
             self._invalid.pop(path, None)
             widget.setStyleSheet("")
         except (ValueError, TypeError):

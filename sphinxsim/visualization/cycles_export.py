@@ -63,8 +63,8 @@ class CyclesSceneState:
     camera_state: dict[str, Any] | None = None
     hidden_bodies: set[str] = field(default_factory=set)
     colouring: dict[str, str] = field(default_factory=dict)
-    palettes: dict[str, str] = field(default_factory=dict)
-    rescale_ranges: dict[tuple[str, str], tuple[float, float]] = field(default_factory=dict)
+    palettes: dict[tuple[str, bool], str] = field(default_factory=dict)
+    rescale_ranges: dict[tuple[str, bool], tuple[float, float]] = field(default_factory=dict)
     opaque_bodies: set[str] = field(default_factory=set)
     clipped_bodies: set[str] = field(default_factory=set)
     clip_origins: dict[str, tuple[float, float, float]] = field(default_factory=dict)
@@ -572,10 +572,8 @@ def resolve_scalar_mapping(
     elif reference is not None:
         vmin, vmax = (0.0 if is_vector else -reference), reference
     else:
-        vmin, vmax = float(finite.min()), float(finite.max())
-        if vmin == vmax:
-            pad = max(abs(vmin) * 0.01, 1e-12)
-            vmin, vmax = vmin - pad, vmax + pad
+        # Fields not registered in simulation_scaling.cpp default to [0, 1].
+        vmin, vmax = 0.0, 1.0
 
     chosen_palette = palette_name if palette_name in _PARTICLE_PALETTES else _DEFAULT_PALETTE
     colours = list(_PARTICLE_PALETTES[chosen_palette])
@@ -1047,13 +1045,20 @@ def export_cycles_scene_bundle(
                 requested_field = color_by if color_by is not None else state.colouring.get(body_name)
                 scalar_spec: dict[str, Any] | None = None
                 if requested_field is not None:
+                    raw_field = pd_filtered.get(requested_field)
+                    is_vector = (
+                        raw_field is not None
+                        and np.asarray(raw_field).ndim == 2
+                        and np.asarray(raw_field).shape[1] in (2, 3)
+                    )
+                    variable_key = (requested_field, is_vector)
                     mapping = resolve_scalar_mapping(
                         body_name,
                         requested_field,
                         pd_filtered,
                         vtp_data.field_data,
-                        palette_name=state.palettes.get(body_name, _DEFAULT_PALETTE),
-                        prescribed_range=state.rescale_ranges.get((body_name, requested_field)),
+                        palette_name=state.palettes.get(variable_key, _DEFAULT_PALETTE),
+                        prescribed_range=state.rescale_ranges.get(variable_key),
                     )
                     if mapping is not None:
                         val_buf = write_buffer(dest, "scalar", mapping["array"], dtype="<f4")

@@ -78,29 +78,50 @@ Design rule:
   the current camera position and projection so actions such as
   `preview --with-particles` do not unexpectedly reset the user's view. Let a
   dimension change select its appropriate default view.
-- For JSON-editor preview toggles, `ConfigVisualizer` groups annotation and
-  visualization actors by canonical dot-separated config path. The runtime
-  clears this binding when rebuilding the plotter and rebinds it after scene
-  population; do not retain actor references across preview rebuilds.
+- Keep per-actor annotation and visualization visibility out of the JSON
+  editor. The persistent preview's empty-view right-click Visibility menu
+  controls bodies, shapes, oriented boxes, and their associated annotations.
 - PyVista point labels use `vtkLabelPlacementMapper` with the text property on
   its input `vtkPointSetToLabelHierarchy`. Resize those labels in place; if a
-  hover fallback replaces an actor, preserve its styling and visibility and
-  rebind editor references. Hidden labels must not respond to hover or click.
+  hover fallback replaces an actor, preserve its styling and visibility.
+  Hidden labels must not respond to hover or click.
+  Annotation visibility and all associated shape/region visibility choices
+  must be combined, including after a preview rebuild or actor replacement.
+- Annotation interaction belongs to `_ShellPreviewRuntime`: use a Qt event
+  filter on the preview widget (as for particle legends) for left-drag and
+  click, mapping widget coordinates to VTK display coordinates. Preserve the
+  initial grab offset, clamp the label anchor to its object's projected bounds,
+  and consume the drag so VTK's interactor style cannot take it over.
+  Click-to-reveal occurs on release only if no drag happened. Do not open an
+  annotation-specific right-click menu; empty-view right-click is reserved for
+  the Visibility menu. Preserve moved anchors across rebuilds for the same
+  config path, and clear them when the preview session closes or switches config.
+- Left-clicking a rendered shape or oriented box should reveal its canonical
+  config entry in the JSON editor. Pick the rendered actor, and only reveal
+  after a click (not a drag); preserve annotation drag and click-to-reveal.
 - Particle legend representation changes swap the mapper on the existing actor
-  so editor bindings survive. VTK 9.3's Gaussian mapper requires direct RGBA
-  colors; mapped scalar colors can crash during rendering. Preserve the color
-  transfer function for the scalar bar when converting particle values to RGBA.
+  so particle visibility state survives. VTK 9.3's Gaussian mapper requires
+  direct RGBA colors; mapped scalar colors can crash during rendering. Preserve
+  the color transfer function for the scalar bar when converting particle
+  values to RGBA.
 - Live/replay updates should reuse particle, time-overlay, and scalar-bar actors:
   update particle inputs and labels in place, rendering once per frame batch.
   Remove scalar bars only when field coloring is disabled or unavailable.
 - `ParticleVisibility` keeps each body's visibility, representation, opacity,
-  field, palette, body/field color range, and per-body clipping across
-  replacement actors and frame updates in the same scene; a new scene resets
-  these choices. Current-range rescaling captures finite data extrema (vector
-  magnitudes for vectors), not the current mapper range or scaling reference.
+  field, and clipping across replacement actors and frame updates in the same
+  scene; a new scene resets these choices. Palette and rescale settings are
+  shared by variable name and scalar/vector type across bodies. One scalar bar
+  is shared per variable and its title omits the body name. Default ranges use
+  the largest available scaling reference for that variable, and
+  current-range rescaling pools finite data extrema across matching bodies
+  (vector magnitudes for vectors), not the current mapper range or scaling
+  reference.
   Clipping is display-only, applies to particle mappers only, and follows actor
   replacements and representation changes. The Qt event filter maps widget
   coordinates to VTK legend/color-bar coordinates and preserves right-drag.
+  When opening a particle probe from a right-click, defer the popup until after
+  the release event and let that release reach VTK; consuming it after VTK saw
+  the press leaves the interactor in an active dolly/zoom state.
   Palette and range changes must update both the particle mapper and its scalar
   bar. Parent particle context menus to the top-level Qt window, not the native
   VTK child widget: Qt can otherwise reject the menu's transient parent on Windows.
@@ -132,8 +153,9 @@ Design rule:
   polling when the solver thread ends.
 - Live simulation playback and plain `replay` exclude `_ite_` snapshots;
   `replay --relaxation` selects only `_ite_` snapshots and does not require
-  a completed simulation. Both read the shared output directory, which can
-  contain older files of the same kind.
+  a completed simulation. Plain replay is available after a continued run ends,
+  even if the solver failed, so partial snapshots can be inspected. Both read
+  the shared output directory, which can contain older files of the same kind.
 - Other shell commands release the retained simulation and delete its temporary
   runtime config. Replacing a preview also releases the previous simulation
   and config before adopting a newly generated one.

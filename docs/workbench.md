@@ -45,7 +45,16 @@ Right-click a body's **Particles** legend entry (without dragging) to access:
 * **Representation**: **Points** or **Sphere splats**.
 * **Transparency**: **Opaque (0%)** or **5% transparent**.
 * **Clip particles**: Per-body interactive clip planes.
+* **Threshold view...**: Filter that body to an inclusive range of a numeric scalar field; this composes with clipping and can be removed with **Clear threshold**.
 * **Color by** (when solver VTP frames are present): Color by scalar fields or vector magnitudes, and right-click the color bar for **Color preset** and **Rescale** options.
+
+Right-click a particle in the viewport to show its point-data values, including
+`OriginalID` when available and its position. This picks the stored particle
+directly without interpolation. The **Visibility** context menu is
+context-sensitive: shape entries are hidden while particle snapshots are
+displayed, and return when the geometry preview is restored. In the persistent
+Qt preview, right-click an empty area of the view to open the menu for bodies,
+auxiliary shapes, and regions.
 
 See [Visualization & Blender Cycles](visualization.md#particle-legend-context-menu) for complete menu details.
 

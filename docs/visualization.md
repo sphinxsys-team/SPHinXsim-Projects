@@ -2,7 +2,7 @@
 
 SPHinXsim provides two complementary visualization layers:
 
-1. **Interactive Qt/PyVista Preview & Inspector**: Pre-run geometry, boundary-condition annotations, particle generation/relaxation, live solver VTP streaming (`--watch`, `continue-to-run`), docked JSON property editing, and per-body particle styling.
+1. **Interactive Qt/PyVista Preview & Inspector**: Pre-run geometry, boundary-condition annotations, particle generation/relaxation, live solver VTP streaming (`--watch`, `continue-to-run`), docked JSON property editing, and particle styling.
 2. **High-Quality Blender Cycles & Scene Bundles**: Isolated, path-traced scientific rendering (`--renderer cycles`) and portable `scene.json` + `.bin` bundle export (`--save-bundle`) that work across workstations and headless compute nodes.
 
 ---
@@ -48,11 +48,96 @@ In the Qt-backed shell Preview and desktop session:
 
 * Hovering an annotation enlarges it.
 * Clicking an annotation reveals and selects the matching entry in the docked property tree (expanding ancestors and clearing the filter if needed). *(These annotation-to-tree links are not currently connected in the Workbench.)*
+* Clicking a rendered shape or oriented box also reveals and selects its corresponding JSON entry, expanding collapsed ancestors as needed.
+* Drag a label to reposition it within the projected bounds of its annotated object. Position is retained when the same preview is rebuilt. Labels associated with a body, shape, or region follow that item's toggle in the view's **Visibility** context menu. The JSON editor does not provide per-actor visibility controls.
 
-### Two-Tier Geometry Strategy
+## Composite surfaces and offset references
+
+The visibility list distinguishes reference surfaces, empty geometry and
+unavailable surfaces, including auxiliary shapes. Hover an unavailable item to
+read its native diagnostic; an enabled checkbox alone does not mean a surface
+could be drawn.
+
+`complex_shape` exports the final filled region in 2D and the final boundary
+mesh in 3D for ordered union/subtraction of disjoint or strictly contained
+components. Internal union faces are omitted; subtraction cavities have inward
+facing boundary triangles. The 2D path reuses the native polygon operations and
+hole-aware triangulator. The 3D path selects component mesh boundaries without
+volumetric sampling or a mandatory C++ VTK dependency.
+
+Partially intersecting, touching, coincident, open or inconsistently oriented
+3D component surfaces are not supported by this exporter. Relation checks have
+bounded work; unsupported or over-budget surfaces produce a diagnostic rather
+than a misleading mesh. Display failure does not change the solver geometry or
+cancel particle generation. This is not a general CAD validator or repair tool.
+
+`extrude_shape` means a surface offset, not directional CAD extrusion. Its
+preview shows the **original reference surface**, with the resolved offset
+thickness and direction. The original shape name remains stable. Positive
+thickness expands, negative thickness contracts, and `"boundary"` resolves to
+four particle spacings. Finite integer and floating-point thickness values are
+accepted; numeric strings, booleans and arbitrary strings are rejected.
+The configuration compiler also accepts explicit length quantities such as
+`{"value": 10, "unit": "cm"}` for thickness. `expanded_box` instead enlarges
+a box on each side and must not be substituted for a general normal offset.
+
+Actual offset geometry still comes from the existing level-set particle
+generation/relaxation algorithm. A composite depending on an offset also displays
+an explicitly labelled construction reference; for example,
+`extrude(STL) - STL` is not presented as a resolved wall mesh. Use particle preview
+to inspect the actual wall. This change does not accelerate level-set generation.
+
+The build writes `geometry-surfaces.json` beside the `Shape<Name>.vtp` files.
+Entries use `representation: "actual"`, `"reference"` or `"unsupported"`, with
+an optional diagnostic `message`, offset `original`/`thickness`, or `empty: true`
+for a resolved empty region. Coordinates and thickness use the existing physical
+length scaling. Copy this metadata together with the VTPs when consuming native
+geometry outside the preview; a VTP filename alone cannot certify a final offset
+surface. `actual` describes the input mesh representation, not a guarantee of
+physical accuracy or an exact analytic curved surface.
+
+Runtime geometry export preserves these optional fields. Reference surfaces are
+excluded from solid-penetration checks and reported as unavailable for that
+check. Legacy output without the metadata remains readable under its previous
+contract; it does not become newly certified by the absence of a reference flag.
+
+### Visibility
+
+In the persistent Qt preview, right-click an empty area of the view to open the
+**Visibility** context menu. It has an individual toggle for each body,
+auxiliary shape and oriented box. Hiding an item also hides its associated
+in-scene annotations. Construction-only inputs are initially hidden when a
+final body uses them; they remain available in the menu. Plain PyVista windows
+provide per-item checkboxes instead. Screenshot mode does not add these
+interactive controls. When particle snapshots are displayed instead of the
+geometry, shape entries are omitted from the menu along with the hidden shapes.
+Their visibility choices are retained and return when the geometry is shown
+again; particle visibility is controlled separately from the particle legend.
+
+Refreshing the same configuration in the persistent window preserves camera and
+visibility choices by stable shape/region name. New items receive defaults;
+loading another configuration starts fresh choices. Visibility does not edit the
+configuration, regenerate particles or affect computation. In particle mode,
+body checkboxes control their particles without resurrecting hidden geometry.
+Live particle updates preserve those choices as actors are replaced.
+
+### Reproducible hollow-container example
+
+```bash
+sphinxsim preview examples/surface_visualization/hollow-box.json
+sphinxsim preview examples/surface_visualization/hollow-box.json --screenshot hollow-box.png
+```
+
+The example subtracts an explicitly defined inner box from an outer box. Its
+hollow surface is independent of offset references. In the persistent window,
+hide `Liquid` to inspect the cavity and toggle `InspectionRegion` to verify that
+the region and its label disappear together. Use `--with-particles` separately to
+inspect particle distribution; it can take longer than geometry preview.
+
+### Native geometry sources
 
 1. **VTP geometry (preferred)**: Passes the configuration to `SPHSimulation.buildGeometries()`, which writes `Shape<Name>.vtp` files under `.build-temp/preview_geometry/output/` for exact meshes (rotations, multipolygons, STL/OBJ meshes).
-2. **Bounds fallback**: For shapes that do not emit VTP meshes (notably boolean `complex_shape` compositions), the visualizer queries `getShapeBounds()` from C++ and renders axis-aligned bounds for constituent sub-shapes.
+2. **Bounds fallback**: Primitive shapes without a VTP can use the C++ bounds. Derived shapes require a native surface.
 
 | Shape Type | VTP Written by C++? |
 | --- | --- |
@@ -61,7 +146,7 @@ In the Qt-backed shell Preview and desktop session:
 | `expanded_box` | Yes |
 | `multipolygon` (2D) | Yes |
 | `triangle_mesh` (3D) | Yes |
-| `complex_shape` | No (sub-shapes rendered via bounds) |
+| `complex_shape` | Yes for supported disjoint or strictly contained components |
 
 If geometry generation fails or a shape produces neither a VTP mesh nor bounds, `preview` exits with an explicit error instead of displaying a misleading partial scene.
 
@@ -89,7 +174,7 @@ sphinxsim> load case.json
 sphinxsim> preview --with-particles   # generates particles & replays _ite_ relaxation frames
 sphinxsim> initialize-simulation      # builds/initializes retained instance & shows t=0
 sphinxsim> continue-to-run            # runs solver & polls latest VTP per body every 75 ms
-sphinxsim> replay                     # replays completed simulation frames (up to 25 FPS)
+sphinxsim> replay                     # replays simulation frames, including output from failed runs
 ```
 
 * `run --with-animation` runs `preview --with-particles`, `initialize-simulation`, and `continue-to-run` in one command.
@@ -104,8 +189,16 @@ Both the Qt-backed shell Preview (**Simulation Properties** dock) and [AI Workbe
 
 In the shell Preview dock, two action menus sit above the tree:
 
-* **Simulation ▾**: **Generate particles**, **Initialize simulation**, **Continue to run**, **Replay animation**.
+* **Simulation ▾**: **Preview** displays the configuration geometry;
+  **Generate particles** builds and displays particles; **Initialize
+  simulation** builds and initializes the retained solver state; **Continue to
+  run** starts that initialized simulation.
 * **Render ▾**: **Render with Cycles…**, **Render fluid surface with Cycles…**, **Export Cycles scene bundle…** (capturing the live camera, hidden bodies, clip planes, active `Color by` field, palette, and rescale range).
+
+Replay is controlled separately from the Simulation menu. Once simulation
+snapshots are available, the replay toolbar appears paused; it does not start
+playing automatically. Use **Play / Pause**, the step buttons, the loop toggle,
+or the step slider to choose whether and how to replay.
 
 ### Right-Click Context Menu
 
@@ -118,7 +211,6 @@ Right-click any tree row for typed actions (unavailable items are dimmed):
 | **Add property** / **Remove property** | Add an optional schema field or remove a non-required property. |
 | **Add** / **Add as** | Append a list item (selecting variant type when polymorphic). |
 | **Duplicate** / **Remove** / **Move up** / **Move down** | Manage list entries. |
-| **Show annotation** / **Show visualization** | Toggle the bound preview annotation or mesh (available in shell Preview and desktop session). |
 
 ### Tree Header Menu, Undo & Saving
 
@@ -133,19 +225,27 @@ Click **Setting ▾** in the column header for **Expand**, **Collapse**, **Rever
 
 In the Qt-backed shell Preview or Workbench canvas, right-click (without dragging) a body's **Particles** legend entry:
 
-* **Show particles**: Toggle visibility of that body's particle cloud (and associated color bar) without altering simulation outputs.
+* **Show particles**: Toggle visibility of that body's particle cloud without altering simulation outputs. A shared color legend remains visible while any matching visible body uses that variable.
 * **Representation → Points / Sphere splats**: Render shaded circular splats with radius `0.5 * body_particle_spacing`. For solid bodies, particle spacing accounts for `particle_generation.bodies[].solid_body.refinement_to_global`; if global spacing is unspecified, radius is estimated from bounds/count.
 * **Transparency → Opaque (0%) / 5% transparent**: Default is 5% transparent.
 * **Clip particles → Enable clipping / Configure clip plane...**: Configure an independent per-body clip plane (origin, normal via **+X** / **+Y** / **+Z**, keep-opposite toggle). Clipping operates on particle centers; sphere splats remain whole.
+* **Threshold view...**: Select a numeric scalar field and inclusive minimum/maximum values to show only particles in that range. The filter applies to this body only and composes with clipping. Select **Clear threshold** in the same menu to restore all particles.
 * **Color by**: Choose **Body color** or any numeric scalar/vector point-data array (vectors color by magnitude) present in the solver VTP frames.
   * Right-click a visible color bar to pick **Color preset** (**Blue to red**, **Viridis**, **Grayscale**) or **Rescale** (**Current range** or **Prescribed range**).
+  * Bodies using the same field name and scalar/vector type share one color legend, titled only with the variable name (and vector magnitude where applicable), plus the same preset and range. **Current range** uses finite values pooled across those bodies.
 * **Vector arrows**: Overlay 3D directional arrow glyphs for any 2D/3D vector field (e.g. `Velocity`), scaled linearly with magnitude up to the scaling reference (or per-frame max) and bounded by a configurable multiple of the particle spacing (`3×` by default).
-  * Choose **Arrow color → By magnitude** (with its own draggable/rescalable scalar bar unless already sharing the active `Color by` bar) or **Solid color**, and adjust max length multiplier or particle stride via **Arrow settings...**.
+  * Choose **Arrow color → By magnitude** (sharing the variable's legend when available) or **Solid color**, and adjust max length multiplier or particle stride via **Arrow settings...**.
   * Arrows follow per-body **Clip particles** and remain visible even when **Show particles** is unchecked.
+
+Right-click a particle in the viewport (not the legend or color bar) to open a
+value list for the picked point. It includes the body, `OriginalID` when
+available, position, and numeric scalar or 2D/3D vector point-data values. This
+is a direct particle pick, not an interpolation; displayed values correspond
+to the currently visible particle data, including any active threshold or clip.
 
 ### Particle Scaling Metadata
 
-Particle VTP files written by SPHinXsim store `Float64` field-data values named `ScalingReference_<variable>` (plus `ScalingReference_Position`). By default, scalar attributes use `[-reference, reference]` and vector magnitudes use `[0, reference]`, falling back to per-frame finite bounds when no reference is present. Particle values inside VTP files remain in physical units.
+Particle VTP files written by SPHinXsim store `Float64` field-data values named `ScalingReference_<variable>` (plus `ScalingReference_Position`). By default, scalar attributes use `[-reference, reference]` and vector magnitudes use `[0, reference]`, where the largest available reference for the same field and type is shared across bodies. Fields without a scaling reference default to `[0, 1]`. Particle values inside VTP files remain in physical units.
 
 ---
 

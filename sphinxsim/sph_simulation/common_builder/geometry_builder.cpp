@@ -1,4 +1,19 @@
 #include "geometry_builder.hpp"
+#include "geometry_surface.h"
+
+#include "complex_geometry.h"
+#include "io_environment.h"
+#include "mapping_shape.h"
+#ifdef SPHINXSYS_2D
+#include "multi_polygon_shape.h"
+#else
+#include "triangle_mesh_shape.h"
+#endif
+
+#include <cmath>
+#include <fstream>
+#include <iostream>
+#include <nlohmann/json.hpp>
 
 namespace SPH
 {
@@ -101,6 +116,8 @@ void GeometryBuilder::createGeometries(EntityManager &config_manager, const json
         }
     }
 
+    fs::remove(fs::path(IO::getEnvironment().OutputFolder()) / "geometry-surfaces.json");
+    GeometrySurfaceExporter surface_exporter;
     UnsignedInt shape_count = 0;
     for (const auto &geo : config.at("shapes"))
     {
@@ -112,8 +129,11 @@ void GeometryBuilder::createGeometries(EntityManager &config_manager, const json
         {
             system_domain_config = parseSystemDomainConfig(shape_bounds, scaling_config, config);
         }
+        surface_exporter.add(*shape, geo, scaling_config, system_domain_config);
         shape_count++;
     }
+
+    surface_exporter.publish();
 
     if (config.contains("oriented_boxes"))
     {
@@ -138,6 +158,24 @@ void GeometryBuilder::addPrimitive(
         return;
     }
 
+    if (type == "bounding_box")
+    {
+        BoundingBoxd bounding_box = parseBoundingBox(scaling_config, config);
+        config_manager.emplaceEntity<BoundingBoxd>(name, bounding_box);
+        return;
+    }
+
+#ifdef SPHINXSYS_2D
+    if (type == "circle")
+    {
+        CircleConfig circle_config = parseCircleConfig(scaling_config, config);
+        config_manager.emplaceEntity<CircleConfig>(name, circle_config);
+        return;
+    }
+#else
+    // 3d-only primitives
+#endif
+
     throw std::runtime_error(
         "GeometryBuilder::addPrimitive: unsupported primitive type: " + type);
 }
@@ -156,6 +194,20 @@ TransformGeometryBox GeometryBuilder::parseBox(const ScalingConfig &scaling_conf
     return TransformGeometryBox(transform, half_size);
 }
 //=================================================================================================//
+BoundingBoxd GeometryBuilder::fetch_or_parseBoundingBox(
+    const ScalingConfig &scaling_config, EntityManager &config_manager, const json &config)
+{
+    if (config.contains("primitive"))
+    {
+        return BoundingBoxd(config_manager.getEntity<BoundingBoxd>(
+            config.at("primitive").get<std::string>()));
+    }
+    else
+    {
+        return parseBoundingBox(scaling_config, config);
+    }
+}
+//=================================================================================================//
 TransformGeometryBox GeometryBuilder::fetch_or_parseBox(
     const ScalingConfig &scaling_config, EntityManager &config_manager, const json &config)
 {
@@ -170,7 +222,22 @@ TransformGeometryBox GeometryBuilder::fetch_or_parseBox(
     }
 }
 //=================================================================================================//
-#ifdef SPHINXSYS_3D
+#ifdef SPHINXSYS_2D
+CircleConfig GeometryBuilder::fectch_or_parseCircleConfig(
+    const ScalingConfig &scaling_config, EntityManager &config_manager, const json &config)
+{
+    if (config.contains("primitive"))
+    {
+        return CircleConfig(config_manager.getEntity<CircleConfig>(
+            config.at("primitive").get<std::string>()));
+    }
+    else
+    {
+        return parseCircleConfig(scaling_config, config);
+    }
+}
+//=================================================================================================//
+#else
 TransformGeometryCylinder GeometryBuilder::fetch_or_parseCylinder(
     const ScalingConfig &scaling_config, EntityManager &config_manager, const json &config)
 {
@@ -259,9 +326,8 @@ MultiPolygon GeometryBuilder::parseMultiPolygon(
     const std::string polygon_type = config.at("type").get<std::string>();
     if (polygon_type == "bounding_box")
     {
-        Vecd lower_bound = scaling_config.jsonToVecd(config.at("lower_bound"), "Length");
-        Vecd upper_bound = scaling_config.jsonToVecd(config.at("upper_bound"), "Length");
-        multi_polygon.addBox(BoundingBoxd(lower_bound, upper_bound), GeometricOps::add);
+        BoundingBoxd bounding_box = fetch_or_parseBoundingBox(scaling_config, config_manager, config);
+        multi_polygon.addBox(bounding_box, GeometricOps::add);
         return multi_polygon;
     }
 
@@ -274,9 +340,8 @@ MultiPolygon GeometryBuilder::parseMultiPolygon(
 
     if (polygon_type == "container_box")
     {
-        BoundingBoxd inner_box(
-            scaling_config.jsonToVecd(config.at("inner_lower_bound"), "Length"),
-            scaling_config.jsonToVecd(config.at("inner_upper_bound"), "Length"));
+        BoundingBoxd inner_box = fetch_or_parseBoundingBox(
+            scaling_config, config_manager, config.at("inner_box"));
         Real thickness = scaling_config.jsonToReal(config.at("thickness"), "Length");
         multi_polygon.addContainerBox(inner_box, thickness, GeometricOps::add);
         return multi_polygon;
@@ -284,10 +349,10 @@ MultiPolygon GeometryBuilder::parseMultiPolygon(
 
     if (polygon_type == "circle")
     {
-        Vecd center = scaling_config.jsonToVecd(config.at("center"), "Length");
-        Real radius = scaling_config.jsonToReal(config.at("radius"), "Length");
-        int resolution = config.at("resolution").get<int>();
-        multi_polygon.addCircle(center, radius, resolution, GeometricOps::add);
+        CircleConfig circle_config =
+            fectch_or_parseCircleConfig(scaling_config, config_manager, config);
+        multi_polygon.addCircle(
+            circle_config.center_, circle_config.radius_, circle_config.resolution_, GeometricOps::add);
         return multi_polygon;
     }
 
@@ -326,6 +391,15 @@ MultiPolygon GeometryBuilder::parseMultiPolygon(
 
     throw std::runtime_error("SPHSimulation::parseMultiPolygon: unsupported polygon type: " + polygon_type);
 }
+//=================================================================================================//
+CircleConfig GeometryBuilder::parseCircleConfig(const ScalingConfig &scaling_config, const json &config)
+{
+    CircleConfig circle_config;
+    circle_config.center_ = scaling_config.jsonToVecd(config.at("center"), "Length");
+    circle_config.radius_ = scaling_config.jsonToReal(config.at("radius"), "Length");
+    circle_config.resolution_ = config.at("resolution").get<int>();
+    return circle_config;
+}
 #endif
 //=================================================================================================//
 Shape *GeometryBuilder::addShape(
@@ -335,6 +409,12 @@ Shape *GeometryBuilder::addShape(
     Real scaling_factor = scaling_config.getScalingRef("Length");
     const std::string name = config.at("name").get<std::string>();
     const std::string type = config.at("type").get<std::string>();
+
+    if (type == "default")
+    {
+        DefaultShape *shape = config_manager.emplaceEntity<DefaultShape>(name, name);
+        return shape;
+    }
 
     if (type == "box")
     {
@@ -346,7 +426,8 @@ Shape *GeometryBuilder::addShape(
 
     if (type == "bounding_box")
     {
-        BoundingBoxd bounding_box = parseBoundingBox(scaling_config, config);
+        BoundingBoxd bounding_box = fetch_or_parseBoundingBox(
+            scaling_config, config_manager, config);
         config_manager.emplaceEntity<BoundingBoxd>(name, bounding_box);
         GeometricShapeBox *shape = config_manager.emplaceEntity<GeometricShapeBox>(name, bounding_box, name);
         shape->writeGeometricShapeBoxToVtp(scaling_factor);
@@ -370,7 +451,7 @@ Shape *GeometryBuilder::addShape(
         Shape &base_shape = config_manager.getEntity<Shape>(original_name);
 
         Real thickness = 0.0;
-        if (config.at("thickness").is_number_float())
+        if (config.at("thickness").is_number())
         {
             thickness = scaling_config.jsonToReal(config.at("thickness"), "Length");
         }
@@ -389,6 +470,12 @@ Shape *GeometryBuilder::addShape(
                     "GeometryBuilder::addShape: unsupported thickness type for extrude_shape: " + thickness_name);
             }
         }
+        else
+        {
+            throw std::runtime_error("extrude_shape thickness must be a finite number or boundary");
+        }
+        if (!std::isfinite(thickness))
+            throw std::runtime_error("extrude_shape thickness must be finite");
         return config_manager.emplaceEntity<ExtrudeShape>(name, base_shape, thickness, name);
     }
 

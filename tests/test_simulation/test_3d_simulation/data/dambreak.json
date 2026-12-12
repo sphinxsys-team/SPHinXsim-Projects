@@ -54,26 +54,33 @@
           "rotation_angle": 0.7854,
           "rotation_axis": [0.0, 0.0, 1.0]
         }
+      },
+      {
+        "name": "MiddleWaterHeightColumn",
+        "type": "region",
+        "half_size": [0.05, 1.0, 0.05],
+        "transform": {
+          "translation": [2.683, 1.0, 0.25],
+          "rotation_angle": 0.0,
+          "rotation_axis": [0.0, 0.0, 1.0]
+        }
       }
     ]
   },
 
   "particle_generation": {
-    "build_and_run": true,
-    "settings": {
-      "bodies": [
-        {
-          "name": "WaterBody",
-          "cylinder_shape_inserts": ["EmitterCylinder"]
-        },
-        {
-          "name": "WallBoundary",
-          "solid_body": {}
-        }
-      ],
-      "relaxation_parameters": {
-        "total_iterations": 1000
+    "bodies": [
+      {
+        "name": "WaterBody",
+        "cylinder_shape_inserts": ["EmitterCylinder"]
+      },
+      {
+        "name": "WallBoundary",
+        "solid_body": {}
       }
+    ],
+    "relaxation_parameters": {
+      "total_iterations": 1000
     }
   },
 
@@ -127,7 +134,21 @@
       ]
     }
   ],
-
+  "reduced_quantity_recording": [
+    {
+      "name": "WaterMechanicalEnergy",
+      "body": "WaterBody",
+      "quantity": "TotalMechanicalEnergy"
+    },
+    {
+      "name": "WaterHeightAtDomainMiddle",
+      "body": "WaterBody",
+      "target": "cell_region",
+      "oriented_box": "MiddleWaterHeightColumn",
+      "quantity": "UpperFrontInAxisDirection",
+      "axis": 1
+    }
+  ],
   "solver_parameters": {
     "end_time": 20.0,
     "output_interval": 0.1,
@@ -135,7 +156,6 @@
     "fluid_dynamics": {
       "acoustic_cfl": 0.6,
       "advection_cfl": 0.25,
-      "surface_type": "free_surface",
       "particle_sort_frequency": 100
     }
   }

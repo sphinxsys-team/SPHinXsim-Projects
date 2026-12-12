@@ -79,23 +79,20 @@
     ]
   },
   "particle_generation": {
-    "build_and_run": true,
-    "settings": {
-      "bodies": [
-        {
-          "name": "MultiPhaseBody",
-          "blockers": ["FillLevel"],
-          "box_shape_inserts": ["EmitterInsert"],
-          "relaxation": { "dependent_bodies": ["WallBoundary"] }
-        },
-        {
-          "name": "WallBoundary",
-          "solid_body": {}
-        }
-      ],
-      "relaxation_parameters": {
-        "total_iterations": 1000
+    "bodies": [
+      {
+        "name": "MultiPhaseBody",
+        "blockers": ["FillLevel"],
+        "box_shape_inserts": ["EmitterInsert"],
+        "relaxation": { "dependent_bodies": ["WallBoundary"] }
+      },
+      {
+        "name": "WallBoundary",
+        "solid_body": {}
       }
+    ],
+    "relaxation_parameters": {
+      "total_iterations": 1000
     }
   },
   "fluid_bodies": [
@@ -200,7 +197,6 @@
     "fluid_dynamics": {
       "acoustic_cfl": 0.6,
       "advection_cfl": 0.25,
-      "surface_type": "free_surface",
       "particle_sort_frequency": 100
     }
   }

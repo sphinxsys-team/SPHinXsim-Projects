@@ -1,6 +1,6 @@
 /**
  * @file    sphinxsim_project.h
- * @brief   tbd.
+ * @brief   Umbrella header for isolated C++ SPHinXsim project extensions.
  * @author  Xiangyu Hu
  */
 
@@ -10,6 +10,7 @@
 #include "active_model.h"
 #include "base_simulation_builder.h"
 #include "composite_solid.h"
+#include "rl_runtime_bridge.h"
 #include "simulation_scaling.h"
 #include "traveling_wave_active_strain.h"
 

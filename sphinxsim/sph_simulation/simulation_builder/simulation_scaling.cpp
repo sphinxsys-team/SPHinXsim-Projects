@@ -1,5 +1,7 @@
 #include "simulation_scaling.h"
 
+#include <nlohmann/json.hpp>
+
 namespace SPH
 {
 //=================================================================================================//
@@ -212,7 +214,7 @@ bool ScalingConfig::isScalingEnabled() const
     return scaling_refs_.any();
 }
 //=================================================================================================//
-UnitMetrics ScalingConfig::getUnitMetrics(std::string unit_name, bool is_required) const
+std::optional<UnitMetrics> ScalingConfig::findUnitMetrics(const std::string &unit_name) const
 {
     if (unit_name == "Dimensionless" || unit_name == "NormalDirection")
         return UnitMetrics{0, 0, 0, 0, 0, 0, 0};
@@ -246,20 +248,33 @@ UnitMetrics ScalingConfig::getUnitMetrics(std::string unit_name, bool is_require
     if (unit_name == "Viscosity")
         return UnitMetrics{-1, 1, -1, 0, 0, 0, 0};
     if (unit_name == "Diffusivity")
-        return UnitMetrics{1, 0, -1, 0, 0, 0, 0};
+        return UnitMetrics{2, 0, -1, 0, 0, 0, 0};
     if (unit_name == "ThermalConductivity")
-        return UnitMetrics{-1, 1, -3, -1, 0, 0, 0};
+        return UnitMetrics{1, 1, -3, -1, 0, 0, 0};
     if (unit_name == "VolumetricHeatCapacity")
-        return UnitMetrics{0, 1, -2, -1, 0, 0, 0};
+        return UnitMetrics{-1, 1, -2, -1, 0, 0, 0};
     if (unit_name == "Energy")
         return UnitMetrics{2, 1, -2, 0, 0, 0, 0};
 
+    return std::nullopt;
+}
+//=================================================================================================//
+UnitMetrics ScalingConfig::getUnitMetrics(std::string unit_name, bool is_required) const
+{
+    auto metrics = findUnitMetrics(unit_name);
+    if (metrics)
+        return *metrics;
     if (is_required)
     {
         throw std::runtime_error(
             "ScalingConfig::getUnitMetrics: not supported: '" + unit_name + "' found!");
     }
     return UnitMetrics{0, 0, 0, 0, 0, 0, 0};
+}
+//=================================================================================================//
+bool ScalingConfig::hasScalingRef(const std::string &unit_name) const
+{
+    return findUnitMetrics(unit_name).has_value();
 }
 //=================================================================================================//
 CharacteristicDimension ScalingConfig::parseCharacteristicDimension(

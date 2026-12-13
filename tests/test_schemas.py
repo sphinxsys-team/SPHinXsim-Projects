@@ -7,7 +7,67 @@ from pathlib import Path
 import pytest
 from pydantic import ValidationError
 
-from sphinxsim.config.schemas import DomainConfig, LogLevel, SimulationConfig
+from sphinxsim.config.schemas import (
+    DomainConfig, LogLevel, MultiPolygonEntryConfig, PrimitiveConfig,
+    ReducedQuantityRecordingConfig, RelaxationBodyConfig, SimulationConfig,
+)
+
+
+def _submerged_cylinder_data():
+    path = Path(__file__).parent / "test_simulation/test_2d_simulation/data/submerged_cylinder.json"
+    return json.loads(path.read_text())
+
+
+def test_circle_primitive_and_references_round_trip():
+    data = _submerged_cylinder_data()
+    cfg = SimulationConfig.model_validate(data)
+    dumped = cfg.model_dump(mode="json", exclude_none=True)
+    assert dumped["geometries"]["primitives"][1] == data["geometries"]["primitives"][1]
+    for index in (0, 1):
+        polygon = dumped["geometries"]["shapes"][index]["polygons"][-1]
+        assert polygon["primitive"] == data["geometries"]["primitives"][1]["name"]
+        assert "center" not in polygon
+
+
+@pytest.mark.parametrize(
+    "overrides",
+    [
+        {"center": None}, {"center": [0, 0, 0]}, {"radius": None},
+        {"radius": 0}, {"resolution": None}, {"resolution": 0},
+    ],
+)
+def test_circle_primitive_rejects_invalid_fields(overrides):
+    data = {"name": "C", "type": "circle", "center": [0, 0], "radius": 1, "resolution": 32}
+    data.update(overrides)
+    with pytest.raises(ValidationError):
+        PrimitiveConfig.model_validate(data)
+
+
+def test_circle_reference_and_inline_fields_are_mutually_exclusive():
+    with pytest.raises(ValidationError, match="either primitive or inline"):
+        MultiPolygonEntryConfig(
+            operation="union", type="circle", primitive="C", center=[0, 0], radius=1, resolution=32,
+        )
+    with pytest.raises(ValidationError, match="requires primitive or center"):
+        MultiPolygonEntryConfig(operation="union", type="circle", center=[0, 0], radius=1)
+
+
+@pytest.mark.parametrize("reference", ["missing", "WaterDomain"])
+def test_circle_primitive_reference_must_exist_and_match_type(reference):
+    data = _submerged_cylinder_data()
+    data["geometries"]["shapes"][0]["polygons"][1]["primitive"] = reference
+    with pytest.raises(ValidationError, match="unknown primitive|must be a circle primitive"):
+        SimulationConfig.model_validate(data)
+
+
+def test_circle_primitive_is_not_supported_in_3d():
+    path = Path(__file__).parent / "test_simulation/test_3d_simulation/data/dambreak.json"
+    data = json.loads(path.read_text())
+    data["geometries"]["primitives"] = [
+        {"name": "C", "type": "circle", "center": [0, 0], "radius": 1, "resolution": 32}
+    ]
+    with pytest.raises(ValidationError, match="dimensionality"):
+        SimulationConfig.model_validate(data)
 
 
 def _make_minimal_fluid_config(**overrides) -> SimulationConfig:
@@ -40,14 +100,11 @@ def _make_minimal_fluid_config(**overrides) -> SimulationConfig:
             ],
         },
         "particle_generation": {
-            "build_and_run": False,
-            "settings": {
-                "bodies": [
-                    {"name": "WaterBody"},
-                    {"name": "WallBoundary", "solid_body": {}},
-                ],
-                "relaxation_parameters": {"total_iterations": 1000},
-            },
+            "bodies": [
+                {"name": "WaterBody"},
+                {"name": "WallBoundary", "solid_body": {}},
+            ],
+            "relaxation_parameters": {"total_iterations": 1000},
         },
         "fluid_bodies": [
             {
@@ -84,7 +141,6 @@ def _make_minimal_fluid_config(**overrides) -> SimulationConfig:
             "fluid_dynamics": {
                 "acoustic_cfl": 0.6,
                 "advection_cfl": 0.25,
-                "surface_type": "free_surface",
                 "particle_sort_frequency": 100,
             },
         },
@@ -115,14 +171,11 @@ def _make_minimal_continuum_config(**overrides) -> SimulationConfig:
             ],
         },
         "particle_generation": {
-            "build_and_run": False,
-            "settings": {
-                "bodies": [
-                    {"name": "ContinuumBody"},
-                    {"name": "WallBoundary", "solid_body": {}},
-                ],
-                "relaxation_parameters": {"total_iterations": 1000},
-            },
+            "bodies": [
+                {"name": "ContinuumBody"},
+                {"name": "WallBoundary", "solid_body": {}},
+            ],
+            "relaxation_parameters": {"total_iterations": 1000},
         },
         "continuum_bodies": [
             {
@@ -148,6 +201,115 @@ def _make_minimal_continuum_config(**overrides) -> SimulationConfig:
     }
     data.update(overrides)
     return SimulationConfig(**data)
+
+
+@pytest.mark.parametrize(
+    ("quantity", "variable"),
+    [
+        ("TotalKineticEnergy", None),
+        ("TotalMechanicalEnergy", None),
+        ("AverageReal", "Pressure"),
+        ("AverageVecd", "Velocity"),
+    ],
+)
+def test_reduced_quantity_recording_accepts_registered_quantities(quantity, variable):
+    config = ReducedQuantityRecordingConfig(
+        name="RecordedValue",
+        body="WaterBody",
+        quantity=quantity,
+        variable=variable,
+    )
+
+    assert config.quantity == quantity
+    assert config.variable == variable
+
+
+@pytest.mark.parametrize(
+    ("quantity", "payload", "message"),
+    [
+        ("AverageReal", {}, "requires variable"),
+        ("AverageVecd", {"variable": "Velocity", "gravity": [0.0, -9.81]},
+         "gravity is only supported"),
+        ("TotalKineticEnergy", {"variable": "Pressure"}, "does not accept variable"),
+        ("UnknownReducer", {}, "Input should be"),
+    ],
+)
+def test_reduced_quantity_recording_rejects_invalid_arguments(quantity, payload, message):
+    with pytest.raises(ValidationError, match=message):
+        ReducedQuantityRecordingConfig(
+            name="RecordedValue",
+            body="WaterBody",
+            quantity=quantity,
+            **payload,
+        )
+
+
+def test_reduced_quantity_recording_accepts_front_axis_and_rejects_unrelated_axis():
+    config = ReducedQuantityRecordingConfig(
+        name="FreeSurfaceHeight",
+        body="WaterBody",
+        target="cell_region",
+        oriented_box="Probe",
+        quantity="UpperFrontInAxisDirection",
+        axis=1,
+    )
+    assert config.axis == 1
+
+    with pytest.raises(ValidationError, match="axis is only supported"):
+        ReducedQuantityRecordingConfig(
+            name="MeanPressure",
+            body="WaterBody",
+            quantity="AverageReal",
+            variable="Pressure",
+            axis=1,
+        )
+
+
+@pytest.mark.parametrize(
+    "payload",
+    [
+        {"target": "particle_region"},
+        {"target": "cell_region", "oriented_box": "Probe", "quantity": "TotalKineticEnergy"},
+        {"target": "body", "oriented_box": "Probe"},
+    ],
+)
+def test_reduced_quantity_recording_rejects_invalid_region_target(payload):
+    with pytest.raises(ValidationError):
+        config = {
+            "name": "ProbeMean",
+            "body": "WaterBody",
+            "quantity": "AverageReal",
+            "variable": "Pressure",
+        }
+        config.update(payload)
+        ReducedQuantityRecordingConfig(**config)
+
+
+def test_simulation_config_accepts_reduced_quantity_recording_and_validates_body():
+    config = _make_minimal_fluid_config(
+        reduced_quantity_recording=[
+            {
+                "name": "MeanPressure",
+                "body": "WaterBody",
+                "quantity": "AverageReal",
+                "variable": "Pressure",
+            }
+        ]
+    )
+
+    assert config.reduced_quantity_recording[0].quantity == "AverageReal"
+
+    data = config.model_dump(mode="json", exclude_none=True)
+    data["reduced_quantity_recording"][0]["target"] = "cell_region"
+    data["reduced_quantity_recording"][0]["oriented_box"] = "MissingBox"
+    with pytest.raises(ValidationError, match="oriented_box 'MissingBox'"):
+        SimulationConfig.model_validate(data)
+
+    data["reduced_quantity_recording"][0].pop("target")
+    data["reduced_quantity_recording"][0].pop("oriented_box")
+    data["reduced_quantity_recording"][0]["body"] = "MissingBody"
+    with pytest.raises(ValidationError, match="recording body 'MissingBody'"):
+        SimulationConfig.model_validate(data)
 
 
 class TestDomainConfig:
@@ -221,7 +383,7 @@ class TestSimulationConfig:
         assert cfg.log_level is LogLevel.INFO
         assert len(cfg.fluid_bodies) == 1
         assert cfg.solver_parameters.fluid_dynamics is not None
-        assert cfg.solver_parameters.fluid_dynamics.surface_type == "free_surface"
+        assert cfg.fluid_bodies[0].surface_type == "free_surface"
 
     def test_log_level_accepts_cpp_parser_values(self):
         for log_level in ("trace", "debug", "info", "warning", "error", "critical", "off"):
@@ -232,22 +394,51 @@ class TestSimulationConfig:
         with pytest.raises(ValidationError, match="log_level"):
             _make_minimal_fluid_config(log_level="verbose")
 
-    def test_fluid_solver_accepts_surface_type(self):
+    def test_fluid_body_accepts_surface_type(self):
         cfg = _make_minimal_fluid_config(
-            solver_parameters={
-                "end_time": 1.0,
-                "output_interval": 0.01,
-                "screen_interval": 100,
-                "fluid_dynamics": {
-                    "acoustic_cfl": 0.6,
-                    "advection_cfl": 0.25,
+            fluid_bodies=[
+                {
+                    "name": "WaterBody",
+                    "material": {
+                        "type": "weakly_compressible_fluid",
+                        "density": 1000.0,
+                    },
                     "surface_type": "open_boundary",
-                    "particle_sort_frequency": 100,
-                },
-            }
+                }
+            ]
         )
-        assert cfg.solver_parameters.fluid_dynamics is not None
-        assert cfg.solver_parameters.fluid_dynamics.surface_type == "open_boundary"
+        assert cfg.fluid_bodies[0].surface_type == "open_boundary"
+
+    def test_fluid_solver_rejects_surface_type(self):
+        with pytest.raises(ValidationError, match="Extra inputs are not permitted"):
+            _make_minimal_fluid_config(
+                solver_parameters={
+                    "end_time": 1.0,
+                    "output_interval": 0.01,
+                    "screen_interval": 100,
+                    "fluid_dynamics": {
+                        "acoustic_cfl": 0.6,
+                        "advection_cfl": 0.25,
+                        "surface_type": "open_boundary",
+                        "particle_sort_frequency": 100,
+                    },
+                }
+            )
+
+    def test_fluid_body_rejects_invalid_surface_type(self):
+        with pytest.raises(ValidationError):
+            _make_minimal_fluid_config(
+                fluid_bodies=[
+                    {
+                        "name": "WaterBody",
+                        "material": {
+                            "type": "weakly_compressible_fluid",
+                            "density": 1000.0,
+                        },
+                        "surface_type": "invalid_surface",
+                    }
+                ]
+            )
 
     def test_fluid_solver_rejects_unknown_key(self):
         with pytest.raises(ValidationError, match="Extra inputs are not permitted"):
@@ -259,7 +450,6 @@ class TestSimulationConfig:
                     "fluid_dynamics": {
                         "acoustic_cfl": 0.6,
                         "advection_cfl": 0.25,
-                        "surface_type": "free_surface",
                         "unsupported_key": "x",
                     },
                 }
@@ -354,6 +544,15 @@ class TestSimulationConfig:
                             "type": "clockwise_points",
                             "points": [[0.6, 0.6], [0.8, 0.6], [0.8, 0.8], [0.6, 0.6]],
                         },
+                        {
+                            "operation": "union",
+                            "type": "container_box",
+                            "inner_box": {
+                                "lower_bound": [0.0, 0.0],
+                                "upper_bound": [0.9, 0.9],
+                            },
+                            "thickness": 0.01,
+                        },
                     ],
                 },
                 {
@@ -380,7 +579,69 @@ class TestSimulationConfig:
             "circle",
             "triangle",
             "clockwise_points",
+            "container_box",
         ]
+        assert multipolygon.polygons[3].inner_box.lower_bound == [0.0, 0.0]
+
+    def test_multipolygon_container_box_accepts_bounding_box_primitive(self):
+        geometries = {
+            "system_domain": {"lower_bound": [0.0, 0.0], "upper_bound": [1.0, 1.0]},
+            "global_resolution": {"particle_spacing": 0.05},
+            "primitives": [
+                {
+                    "name": "WaterBounds",
+                    "type": "bounding_box",
+                    "lower_bound": [0.1, 0.1],
+                    "upper_bound": [0.5, 0.5],
+                },
+                {
+                    "name": "ContainerBounds",
+                    "type": "bounding_box",
+                    "lower_bound": [0.0, 0.0],
+                    "upper_bound": [1.0, 1.0],
+                }
+            ],
+            "shapes": [
+                {
+                    "name": "WaterBody",
+                    "type": "bounding_box",
+                    "primitive": "WaterBounds",
+                },
+                {
+                    "name": "WallBoundary",
+                    "type": "multipolygon",
+                    "polygons": [
+                        {
+                            "operation": "union",
+                            "type": "bounding_box",
+                            "primitive": "ContainerBounds",
+                        },
+                        {
+                            "operation": "union",
+                            "type": "container_box",
+                            "inner_box": {"primitive": "ContainerBounds"},
+                            "thickness": 0.01,
+                        }
+                    ],
+                },
+            ],
+            "oriented_boxes": [
+                {
+                    "name": "Inlet",
+                    "type": "region",
+                    "half_size": [0.1, 0.05],
+                    "transform": {"translation": [0.05, 0.2], "rotation_angle": 0.0},
+                }
+            ],
+        }
+
+        cfg = _make_minimal_fluid_config(geometries=geometries)
+        assert cfg.geometries.shapes[0].primitive == "WaterBounds"
+        polygons = cfg.geometries.shapes[1].polygons
+        assert polygons[0].type.value == "bounding_box"
+        assert polygons[0].primitive == "ContainerBounds"
+        inner_box = polygons[1].inner_box
+        assert inner_box.primitive == "ContainerBounds"
 
     def test_multipolygon_data_file_uses_file_name(self):
         geometries = {
@@ -453,14 +714,11 @@ class TestSimulationConfig:
         ]
 
         particle_generation = {
-            "build_and_run": False,
-            "settings": {
-                "bodies": [
-                    {"name": "TetraBody"},
-                    {"name": "WallBoundary", "solid_body": {}},
-                ],
-                "relaxation_parameters": {"total_iterations": 1000},
-            },
+            "bodies": [
+                {"name": "TetraBody"},
+                {"name": "WallBoundary", "solid_body": {}},
+            ],
+            "relaxation_parameters": {"total_iterations": 1000},
         }
 
         cfg = _make_minimal_continuum_config(
@@ -577,10 +835,10 @@ class TestSimulationConfig:
     def test_duplicate_particle_generation_body_name_rejected(self):
         cfg = _make_minimal_fluid_config()
         data = cfg.model_dump(mode="json", exclude_none=True)
-        duplicate = json.loads(json.dumps(data["particle_generation"]["settings"]["bodies"][0]))
-        data["particle_generation"]["settings"]["bodies"].append(duplicate)
+        duplicate = json.loads(json.dumps(data["particle_generation"]["bodies"][0]))
+        data["particle_generation"]["bodies"].append(duplicate)
 
-        with pytest.raises(ValidationError, match="settings.bodies must use unique body names"):
+        with pytest.raises(ValidationError, match="bodies must use unique body names"):
             SimulationConfig.model_validate(data)
 
     @pytest.mark.parametrize("non_finite", [math.nan, math.inf, -math.inf])
@@ -654,72 +912,109 @@ class TestSimulationConfig:
                 ]
             )
 
+    def test_wall_bounding_boundary_condition_does_not_require_oriented_box(self):
+        cfg = _make_minimal_fluid_config(
+            fluid_boundary_conditions=[
+                {
+                    "body_name": "WaterBody",
+                    "type": "wall_bounding",
+                }
+            ]
+        )
+
+        boundary_condition = cfg.fluid_boundary_conditions[0]
+        assert boundary_condition.type.value == "wall_bounding"
+        assert boundary_condition.oriented_box is None
+
+    def test_boundary_condition_requires_oriented_box(self):
+        with pytest.raises(ValidationError, match="requires oriented_box"):
+            _make_minimal_fluid_config(
+                fluid_boundary_conditions=[
+                    {
+                        "body_name": "WaterBody",
+                        "type": "emitter",
+                        "inflow_speed": 1.0,
+                    }
+                ]
+            )
+
     def test_particle_generation_blockers_accept_existing_oriented_box(self):
         cfg = _make_minimal_fluid_config(
             particle_generation={
-                "build_and_run": False,
-                "settings": {
-                    "bodies": [
-                        {"name": "WaterBody", "blockers": ["Inlet"]},
-                        {"name": "WallBoundary", "solid_body": {}},
-                    ],
-                    "relaxation_parameters": {"total_iterations": 1000},
-                },
+                "bodies": [
+                    {"name": "WaterBody", "blockers": ["Inlet"]},
+                    {"name": "WallBoundary", "solid_body": {}},
+                ],
+                "relaxation_parameters": {"total_iterations": 1000},
             }
         )
-        assert cfg.particle_generation.settings is not None
-        assert cfg.particle_generation.settings.bodies[0].blockers == ["Inlet"]
+        assert cfg.particle_generation.bodies[0].blockers == ["Inlet"]
+
+    @pytest.mark.parametrize("factor", [0.0, 0.25, 1.5])
+    def test_relaxation_randomization_round_trips(self, factor):
+        cfg = _make_minimal_fluid_config(
+            particle_generation={
+                "bodies": [
+                    {"name": "WaterBody", "relaxation": {"randomization": factor}},
+                    {"name": "WallBoundary", "solid_body": {}},
+                ],
+            }
+        )
+        relaxation = cfg.particle_generation.bodies[0].relaxation
+        assert relaxation.randomization == factor
+        assert cfg.model_dump(mode="json")["particle_generation"]["bodies"][0]["relaxation"]["randomization"] == factor
+
+    def test_relaxation_randomization_defaults_to_native_value(self):
+        assert RelaxationBodyConfig().randomization == 0.25
+        schema = SimulationConfig.model_json_schema()["$defs"]["RelaxationBodyConfig"]
+        assert schema["properties"]["randomization"]["default"] == 0.25
+        assert schema["properties"]["randomization"]["type"] == "number"
+
+    @pytest.mark.parametrize("factor", [None, "invalid", {}, float("inf"), float("nan")])
+    def test_relaxation_randomization_rejects_invalid_values(self, factor):
+        with pytest.raises(ValidationError, match="randomization"):
+            RelaxationBodyConfig(randomization=factor)
 
     def test_particle_generation_blockers_reject_unknown_oriented_box(self):
         with pytest.raises(ValidationError, match="blockers entries must reference existing"):
             _make_minimal_fluid_config(
                 particle_generation={
-                    "build_and_run": False,
-                    "settings": {
-                        "bodies": [
-                            {"name": "WaterBody", "blockers": ["MissingBox"]},
-                            {"name": "WallBoundary", "solid_body": {}},
-                        ],
-                        "relaxation_parameters": {"total_iterations": 1000},
-                    },
+                    "bodies": [
+                        {"name": "WaterBody", "blockers": ["MissingBox"]},
+                        {"name": "WallBoundary", "solid_body": {}},
+                    ],
+                    "relaxation_parameters": {"total_iterations": 1000},
                 }
             )
 
     def test_particle_generation_box_shape_inserts_accept_existing_shape(self):
         cfg = _make_minimal_fluid_config(
             particle_generation={
-                "build_and_run": False,
-                "settings": {
-                    "bodies": [
-                        {"name": "WaterBody", "box_shape_inserts": ["WallBoundary"]},
-                        {"name": "WallBoundary", "solid_body": {}},
-                    ],
-                    "relaxation_parameters": {"total_iterations": 1000},
-                },
+                "bodies": [
+                    {"name": "WaterBody", "box_shape_inserts": ["WallBoundary"]},
+                    {"name": "WallBoundary", "solid_body": {}},
+                ],
+                "relaxation_parameters": {"total_iterations": 1000},
             }
         )
-        assert cfg.particle_generation.settings is not None
-        assert cfg.particle_generation.settings.bodies[0].box_shape_inserts == ["WallBoundary"]
+        assert cfg.particle_generation.bodies[0].box_shape_inserts == ["WallBoundary"]
 
     def test_particle_generation_box_shape_inserts_reject_unknown_shape(self):
         with pytest.raises(ValidationError, match="box_shape_inserts entries must reference existing"):
             _make_minimal_fluid_config(
                 particle_generation={
-                    "build_and_run": False,
-                    "settings": {
-                        "bodies": [
-                            {"name": "WaterBody", "box_shape_inserts": ["MissingShape"]},
-                            {"name": "WallBoundary", "solid_body": {}},
-                        ],
-                        "relaxation_parameters": {"total_iterations": 1000},
-                    },
+                    "bodies": [
+                        {"name": "WaterBody", "box_shape_inserts": ["MissingShape"]},
+                        {"name": "WallBoundary", "solid_body": {}},
+                    ],
+                    "relaxation_parameters": {"total_iterations": 1000},
                 }
             )
 
     def test_particle_generation_box_shape_inserts_reject_non_box_shape(self):
         data_path = Path("tests/test_simulation/test_3d_simulation/data/dambreak.json")
         data = json.loads(data_path.read_text())
-        data["particle_generation"]["settings"]["bodies"][0]["box_shape_inserts"] = ["WallBoundary"]
+        data["particle_generation"]["bodies"][0]["box_shape_inserts"] = ["WallBoundary"]
 
         with pytest.raises(ValidationError, match="box-compatible shapes"):
             SimulationConfig.model_validate(data)
@@ -730,13 +1025,12 @@ class TestSimulationConfig:
 
         cfg = SimulationConfig.model_validate(data)
 
-        assert cfg.particle_generation.settings is not None
-        assert cfg.particle_generation.settings.bodies[0].cylinder_shape_inserts == ["EmitterCylinder"]
+        assert cfg.particle_generation.bodies[0].cylinder_shape_inserts == ["EmitterCylinder"]
 
     def test_particle_generation_cylinder_shape_inserts_reject_unknown_shape(self):
         data_path = Path("tests/test_simulation/test_3d_simulation/data/dambreak.json")
         data = json.loads(data_path.read_text())
-        data["particle_generation"]["settings"]["bodies"][0]["cylinder_shape_inserts"] = ["MissingShape"]
+        data["particle_generation"]["bodies"][0]["cylinder_shape_inserts"] = ["MissingShape"]
 
         with pytest.raises(ValidationError, match="cylinder_shape_inserts entries must reference existing"):
             SimulationConfig.model_validate(data)
@@ -744,7 +1038,7 @@ class TestSimulationConfig:
     def test_particle_generation_cylinder_shape_inserts_reject_non_cylinder_shape(self):
         data_path = Path("tests/test_simulation/test_3d_simulation/data/dambreak.json")
         data = json.loads(data_path.read_text())
-        data["particle_generation"]["settings"]["bodies"][0]["cylinder_shape_inserts"] = ["WallInnerBox"]
+        data["particle_generation"]["bodies"][0]["cylinder_shape_inserts"] = ["WallInnerBox"]
 
         with pytest.raises(ValidationError, match="must reference cylinder shapes"):
             SimulationConfig.model_validate(data)
@@ -753,20 +1047,17 @@ class TestSimulationConfig:
         with pytest.warns(UserWarning, match="contains unknown keys that are preserved"):
             cfg = _make_minimal_fluid_config(
                 particle_generation={
-                    "build_and_run": False,
-                    "settings": {
-                        "bodies": [
-                            {"name": "WaterBody", "unknown_key": ["Inlet"]},
-                            {"name": "WallBoundary", "solid_body": {}},
-                        ],
-                        "relaxation_parameters": {"total_iterations": 1000},
-                    },
+                    "bodies": [
+                        {"name": "WaterBody", "unknown_key": ["Inlet"]},
+                        {"name": "WallBoundary", "solid_body": {}},
+                    ],
+                    "relaxation_parameters": {"total_iterations": 1000},
                 }
             )
 
         dumped = cfg.model_dump(mode="json")
-        assert "unknown_key" in dumped["particle_generation"]["settings"]["bodies"][0]
-        assert dumped["particle_generation"]["settings"]["bodies"][0]["unknown_key"] == ["Inlet"]
+        assert "unknown_key" in dumped["particle_generation"]["bodies"][0]
+        assert dumped["particle_generation"]["bodies"][0]["unknown_key"] == ["Inlet"]
 
     def test_global_resolution_is_required(self):
         data = _make_minimal_fluid_config().model_dump(mode="json")
@@ -859,10 +1150,37 @@ class TestSimulationConfig:
         payload = json.loads(fixture_path.read_text())
         cfg = SimulationConfig.model_validate(payload)
 
+        assert cfg.geometries.shapes[0].type.value == "default"
         schedule = cfg.fluid_boundary_conditions[0].on_schedule
         assert schedule is not None
         assert schedule.switch_on_time == pytest.approx(1.0)
         assert schedule.duration == pytest.approx(25.0)
+
+    def test_default_shape_rejects_geometry_fields(self):
+        data = _make_minimal_fluid_config().model_dump(mode="json", exclude_none=True)
+        data["geometries"]["shapes"][0] = {
+            "name": "WaterBody",
+            "type": "default",
+            "file_name": "water.stl",
+        }
+
+        with pytest.raises(ValidationError, match="default shape must not define geometry fields"):
+            SimulationConfig.model_validate(data)
+
+    def test_two_phase_dambreak_fixture_accepts_wall_bounding_boundary_condition(self):
+        fixture_path = (
+            Path(__file__).parent
+            / "test_simulation"
+            / "test_2d_simulation"
+            / "data"
+            / "two_phase_dambreak.json"
+        )
+        payload = json.loads(fixture_path.read_text())
+        cfg = SimulationConfig.model_validate(payload)
+
+        boundary_condition = cfg.fluid_boundary_conditions[0]
+        assert boundary_condition.type.value == "wall_bounding"
+        assert boundary_condition.oriented_box is None
 
     def test_boundary_condition_schedule_rejects_negative_duration(self):
         with pytest.raises(ValidationError):
@@ -901,7 +1219,7 @@ class TestSimulationConfig:
         assert schedule.switch_on_time == pytest.approx(0.0)
         assert schedule.duration is None
 
-    def test_fluid_dynamics_rejects_multiple_fluid_bodies(self):
+    def test_fluid_dynamics_accepts_multiple_fluid_bodies(self):
         data = _make_minimal_fluid_config().model_dump(mode="json", exclude_none=True)
         extra_body = json.loads(json.dumps(data["fluid_bodies"][0]))
         extra_body["name"] = "WaterBody2"
@@ -913,10 +1231,29 @@ class TestSimulationConfig:
                 "upper_bound": [0.8, 0.2],
             }
         )
-        data["particle_generation"]["settings"]["bodies"].append({"name": "WaterBody2"})
+        data["particle_generation"]["bodies"].append({"name": "WaterBody2"})
         data["fluid_bodies"].append(extra_body)
 
-        with pytest.raises(ValidationError, match="exactly one fluid body"):
+        config = SimulationConfig.model_validate(data)
+        assert [body.name for body in config.fluid_bodies] == ["WaterBody", "WaterBody2"]
+
+    def test_primitive_dimension_must_match_system_domain(self):
+        data = _make_minimal_fluid_config().model_dump(mode="json", exclude_none=True)
+        data["geometries"]["primitives"] = [
+            {
+                "name": "WaterBounds",
+                "type": "bounding_box",
+                "lower_bound": [0.0, 0.0, 0.0],
+                "upper_bound": [0.4, 0.2, 0.1],
+            }
+        ]
+        data["geometries"]["shapes"][0] = {
+            "name": "WaterBody",
+            "type": "bounding_box",
+            "primitive": "WaterBounds",
+        }
+
+        with pytest.raises(ValidationError, match="dimensionality must be consistent"):
             SimulationConfig.model_validate(data)
 
     def test_continuum_dynamics_rejects_multiple_continuum_bodies(self):
@@ -931,7 +1268,7 @@ class TestSimulationConfig:
                 "upper_bound": [0.8, 0.2],
             }
         )
-        data["particle_generation"]["settings"]["bodies"].append({"name": "ContinuumBody2"})
+        data["particle_generation"]["bodies"].append({"name": "ContinuumBody2"})
         data["continuum_bodies"].append(extra_body)
 
         with pytest.raises(ValidationError, match="exactly one continuum body"):
@@ -1032,6 +1369,7 @@ class TestSimulationConfig:
                     "oriented_box": "Inlet",
                     "type": "emitter",
                     "inflow_speed": 1.5,
+                    "temperature": 20.0,
                     "multi_species_phases": [
                         {
                             "phase_name": "SpeciesPhaseA",
@@ -1044,6 +1382,7 @@ class TestSimulationConfig:
         )
 
         bc = cfg.fluid_boundary_conditions[0]
+        assert bc.temperature == 20.0
         assert bc.multi_species_phases is not None
         assert bc.multi_species_phases[0].phase_name == "SpeciesPhaseA"
         assert bc.multi_species_phases[0].mass_fractions == pytest.approx([0.4, 0.6])
@@ -1251,35 +1590,6 @@ class TestSimulationConfig:
                 ]
             )
 
-    def test_continuum_solver_accepts_surface_type(self):
-        cfg = _make_minimal_continuum_config(
-            solver_parameters={
-                "end_time": 1.0,
-                "output_interval": 0.01,
-                "continuum_dynamics": {
-                    "acoustic_cfl": 0.4,
-                    "advection_cfl": 0.2,
-                    "surface_type": "open_boundary",
-                },
-            }
-        )
-        assert cfg.solver_parameters.continuum_dynamics is not None
-        assert cfg.solver_parameters.continuum_dynamics.surface_type == "open_boundary"
-
-    def test_continuum_solver_rejects_invalid_surface_type(self):
-        with pytest.raises(ValidationError):
-            _make_minimal_continuum_config(
-                solver_parameters={
-                    "end_time": 1.0,
-                    "output_interval": 0.01,
-                    "continuum_dynamics": {
-                        "acoustic_cfl": 0.4,
-                        "advection_cfl": 0.2,
-                        "surface_type": "invalid_surface",
-                    },
-                }
-            )
-
     def test_continuum_solver_accepts_plastic_riemann_dissipation_factor(self):
         cfg = _make_minimal_continuum_config(
             solver_parameters={
@@ -1397,7 +1707,6 @@ class TestSimulationConfig:
                     "acoustic_cfl": 0.6,
                     "advection_cfl": 0.25,
                     "max_velocity_factor": 2.0,
-                    "surface_type": "free_surface",
                     "particle_sort_frequency": 100,
                 },
             }

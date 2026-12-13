@@ -1,12 +1,16 @@
 #include "fluid_simulation_builder.h"
 
-#include "base_simulation_builder.hpp"
 #include "constraint_builder.h"
-#include "fluid_dynamics_builder.hpp"
-#include "solid_dynamics_builder.hpp"
+#include "io_base_ck.h"
+#include "recording_builder.h"
+#include "solid_dynamics_builder.h"
+#include "sph_simulation.h"
+#include "sph_solver.h"
+#include "thermal_dynamics_builder.h"
 
-#include "force_on_structure.h"
-#include "thermal_dynamics_builder.hpp"
+#include <iomanip>
+#include <iostream>
+#include <nlohmann/json.hpp>
 namespace SPH
 {
 using namespace fluid_dynamics;
@@ -28,7 +32,7 @@ void FluidSimulationBuilder::buildSimulation(SPHSimulation &sim, const json &con
     // Define the main numerical methods used in the simulation.
     //----------------------------------------------------------------------
     auto &main_methods = sph_solver.getMainMethodContainer();
-    RecordingBuilder::createBodyStatesRecording(sph_system, config_manager, main_methods);
+    RecordingBuilder::createBodyStatesRecording(sph_system, main_methods);
     // Relations (inner + contacts, fluid and solid) are built by the shared
     // update-configuration step and registered for per-step updates, then
     // retrieved by name where needed below.
@@ -45,8 +49,8 @@ void FluidSimulationBuilder::buildSimulation(SPHSimulation &sim, const json &con
 
     auto &fluid_linear_correction_matrix = FluidDynamicsBuilder::addLinearCorrectionMatrix(sim, main_methods);
 
-    auto &fluid_acoustic_step_1st_half = FluidDynamicsBuilder::addAcousticHalfStep<AcousticStep1stHalf>(sim, main_methods);
-    auto &fluid_acoustic_step_2nd_half = FluidDynamicsBuilder::addAcousticHalfStep<AcousticStep2ndHalf>(sim, main_methods);
+    auto &fluid_acoustic_step_1st_half = FluidDynamicsBuilder::addAcousticStep1stHalf(sim, main_methods);
+    auto &fluid_acoustic_step_2nd_half = FluidDynamicsBuilder::addAcousticStep2ndHalf(sim, main_methods);
     auto &fluid_density_regularization = FluidDynamicsBuilder::addDensityRegularization(sim, main_methods);
 
     auto &fluid_advection_time_step = FluidDynamicsBuilder::addAdvectionTimeStep(sim, main_methods);
@@ -56,6 +60,7 @@ void FluidSimulationBuilder::buildSimulation(SPHSimulation &sim, const json &con
     //----------------------------------------------------------------------
     buildStartupAccelerationIfPresent(sim, main_methods, config);
     buildExternalForceIfPresent(sim, main_methods, config);
+    FluidDynamicsBuilder::addSubscaleBuoyancyIfPresent(sim, main_methods);
     FluidDynamicsBuilder::buildTransportVelocityFormulationIfNotFreeSurface(sim, main_methods);
     FluidDynamicsBuilder::buildViscousForceIfPresent(sim, main_methods);
     ThermalDynamicsBuilder::buildThermalDynamicsIfPresent(sim, main_methods);
@@ -74,14 +79,14 @@ void FluidSimulationBuilder::buildSimulation(SPHSimulation &sim, const json &con
     //----------------------------------------------------------------------
     RecordingBuilder::finalizeBodyStatesRecording(sph_system, config_manager, config);
     RecordingBuilder::buildObservationIfPresent(sim, main_methods, config);
-    RecordingBuilder::buildEnergyRecordingIfPresent(sim, main_methods, config);
-    auto &body_state_recorder = RecordingBuilder::getBodyStatesRecording(config_manager);
+    RecordingBuilder::buildReducedQuantityRecordingIfPresent(sim, main_methods, config);
+    auto &body_state_recorder = RecordingBuilder::getBodyStatesRecording(sph_system);
     //----------------------------------------------------------------------
     //	Define time integration method, screen output and observation sample rate.
     //----------------------------------------------------------------------
     auto &solver_common_config = config_manager.getEntity<SolverCommonConfig>("SolverCommonConfig");
     auto &time_stepper = sph_solver.getTimeStepper();
-    auto &advection_step = time_stepper.addTriggerByInterval(fluid_advection_time_step.exec());
+    auto &advection_step = time_stepper.addTriggerByInterval();
     auto &state_recording_trigger = time_stepper.addTriggerByInterval(solver_common_config.output_interval_);
     time_stepper.setScreeningInterval(solver_common_config.screen_interval_);
     time_stepper.setObservationInterval(solver_common_config.observation_interval_);
@@ -97,6 +102,7 @@ void FluidSimulationBuilder::buildSimulation(SPHSimulation &sim, const json &con
             initialization_pipeline.run_hooks(InitializationHookPoint::InitialCondition);
             initialization_pipeline.run_hooks(InitializationHookPoint::AfterInitialCondition);
             initialization_pipeline.run_hooks(InitializationHookPoint::PreSimulationSanityCheck);
+            time_stepper.setInitialGlobalTimeStepSize(fluid_acoustic_time_step.exec());
 
             initialization_pipeline.run_hooks(InitializationHookPoint::RestartFromFile);
             initialization_pipeline.run_hooks(InitializationHookPoint::UpdateConfigurationAfterRestart);
@@ -109,6 +115,9 @@ void FluidSimulationBuilder::buildSimulation(SPHSimulation &sim, const json &con
 
             initialization_pipeline.run_hooks(InitializationHookPoint::InitialObservation);
             body_state_recorder.writeToFile();
+
+            Real initial_advection_dt = fluid_advection_time_step.exec();
+            advection_step.resetInitialInterval(initial_advection_dt);
         });
     //----------------------------------------------------------------------
     // Define the time integration method (dual acoustic/advection stepping).
@@ -119,11 +128,31 @@ void FluidSimulationBuilder::buildSimulation(SPHSimulation &sim, const json &con
         [&]()
         {
             Real dt = time_stepper.incrementPhysicalTime(fluid_acoustic_time_step);
+            if (time_stepper.isGlobalTimeStepSizeTooSmall(dt))
+            {
+                std::cerr << "\nError: Global time step size is too small. Simulation terminated.\n";
+                std::cerr << "\nPlease check the last body state after termination.\n";
+                body_state_recorder.writeToFile();
+                std::exit(EXIT_FAILURE);
+            }
+
             simulation_pipeline.run_hooks(SimulationHookPoint::BeforeMainPhysicalTimeStep);
             fluid_acoustic_step_1st_half.exec(dt);
             simulation_pipeline.run_hooks(SimulationHookPoint::BoundaryCondition);
             fluid_acoustic_step_2nd_half.exec(dt);
             simulation_pipeline.run_hooks(SimulationHookPoint::CouplingSynchronization);
+
+            if (time_stepper.isFirstComputingStep() || time_stepper.isScreeningStep())
+            {
+                std::cout << std::fixed << std::setprecision(9)
+                          << "N=" << time_stepper.getIterationStep()
+                          << "  Time = " << time_stepper.getPhysicalTimeWithScalingRef()
+                          << "  advection_dt = " << advection_step.getIntervalWithScalingRef()
+                          << "(scaled: " << advection_step.getInterval() << "),"
+                          << "  acoustic_dt = " << time_stepper.getGlobalTimeStepSizeWithScalingRef()
+                          << "(scaled: " << time_stepper.getGlobalTimeStepSize() << ")"
+                          << "\n";
+            }
         });
 
     simulation_pipeline.main_steps.push_back( // advection or particle configuration step
@@ -134,18 +163,6 @@ void FluidSimulationBuilder::buildSimulation(SPHSimulation &sim, const json &con
                 fluid_particle_position.exec();
                 simulation_pipeline.run_hooks(SimulationHookPoint::PositionConstraint);
                 time_stepper.incrementIterationStep();
-
-                if (time_stepper.isFirstComputingStep() || time_stepper.isScreeningStep())
-                {
-                    std::cout << std::fixed << std::setprecision(9)
-                              << "N=" << time_stepper.getIterationStep()
-                              << "  Time = " << time_stepper.getPhysicalTimeWithScalingRef()
-                              << "  advection_dt = " << advection_step.getIntervalWithScalingRef()
-                              << "(scaled: " << advection_step.getInterval() << "),"
-                              << "  acoustic_dt = " << time_stepper.getGlobalTimeStepSizeWithScalingRef()
-                              << "(scaled: " << time_stepper.getGlobalTimeStepSize() << ")"
-                              << "\n";
-                }
 
                 if (time_stepper.isObservationStep())
                 {
@@ -199,8 +216,6 @@ FluidSolverConfig FluidSimulationBuilder::parseFluidSolverConfig(
     if (config.contains("max_velocity_factor"))
         params.max_velocity_factor_ = scaling_config.jsonToReal(
             config.at("max_velocity_factor"), "Dimensionless");
-    if (config.contains("surface_type"))
-        params.surface_type_ = config.at("surface_type").get<std::string>();
     if (config.contains("kernel_correction"))
         params.kernel_correction_ = config.at("kernel_correction").get<std::string>();
     if (config.contains("particle_sort_frequency"))

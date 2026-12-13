@@ -30,7 +30,6 @@
 #define CONTINUUM_DYNAMICS_BUILDER_H
 
 #include "base_simulation_builder.h"
-#include "sph_solver.h"
 
 namespace SPH
 {
@@ -48,7 +47,6 @@ struct ContinuumSolverParameters
     Real shear_stress_damping_{0.0};
     Real hourglass_factor_{2.0};
     Real plastic_riemann_dissipation_factor_{20.0 * (Real)Dimensions};
-    std::string surface_type_ = "free_surface";
 };
 
 class ContinuumDynamicsBuilder

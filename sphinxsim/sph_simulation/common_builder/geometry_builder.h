@@ -29,15 +29,25 @@
 #ifndef GEOMETRY_BUILDER_H
 #define GEOMETRY_BUILDER_H
 
-#include "base_simulation_builder.h"
-#include "sphinxsys.h"
+#include "geometric_shape.h"
+#include "simulation_scaling.h"
+#include "sphinxsys_entity.h"
+#ifndef SPHINXSYS_2D
+#include "geometric_element_and_shape_3d.h"
+#endif
 
 #include <filesystem>
+#include <map>
+#include <string>
+#include <utility>
+#include <vector>
 namespace fs = std::filesystem;
 
 namespace SPH
 {
-class EntityManager;
+#ifdef SPHINXSYS_2D
+class MultiPolygon;
+#endif
 
 struct SystemDomainConfig
 {
@@ -46,10 +56,15 @@ struct SystemDomainConfig
     void updateSystemDomain(const BoundingBoxd &shape_bounds);
 };
 
+Rotation getRotationFromXAxis(const Vecd &direction);
+
 #ifdef SPHINXSYS_2D
-Rotation getRotationFromXAxis(const Vecd &direction);
-#else
-Rotation getRotationFromXAxis(const Vecd &direction);
+struct CircleConfig
+{
+    Real radius_;
+    Vec2d center_;
+    int resolution_;
+};
 #endif
 
 class GeometryBuilder
@@ -77,6 +92,7 @@ class GeometryBuilder
 #ifdef SPHINXSYS_2D
     static MultiPolygon parseMultiPolygon(
         const ScalingConfig &scaling_config, EntityManager &config_manager, const json &config);
+    static CircleConfig parseCircleConfig(const ScalingConfig &scaling_config, const json &config);
 #endif
 
   private:
@@ -85,10 +101,15 @@ class GeometryBuilder
     json loadConfig();
 
     static void addPrimitive(const ScalingConfig &scaling_config, EntityManager &config_manager, const json &config);
+    static BoundingBoxd fetch_or_parseBoundingBox(
+        const ScalingConfig &scaling_config, EntityManager &config_manager, const json &config);
     static TransformGeometryBox fetch_or_parseBox(
         const ScalingConfig &scaling_config, EntityManager &config_manager, const json &config);
 
-#ifdef SPHINXSYS_3D
+#ifdef SPHINXSYS_2D
+    static CircleConfig fectch_or_parseCircleConfig(
+        const ScalingConfig &scaling_config, EntityManager &config_manager, const json &config);
+#else
     static TransformGeometryCylinder fetch_or_parseCylinder(
         const ScalingConfig &scaling_config, EntityManager &config_manager, const json &config);
 #endif

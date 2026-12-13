@@ -1,8 +1,14 @@
 #include "continuum_simulation_builder.h"
 
 #include "constraint_builder.h"
+#include "io_base_ck.h"
 #include "recording_builder.h"
 #include "sph_simulation.h"
+#include "sph_solver.h"
+
+#include <iomanip>
+#include <iostream>
+#include <nlohmann/json.hpp>
 
 namespace SPH
 {
@@ -27,7 +33,7 @@ void ContinuumSimulationBuilder::buildSimulation(SPHSimulation &sim, const json 
     // update body relations, are defined first.
     //----------------------------------------------------------------------
     auto &main_methods = sph_solver.getMainMethodContainer();
-    RecordingBuilder::createBodyStatesRecording(sph_system, config_manager, main_methods);
+    RecordingBuilder::createBodyStatesRecording(sph_system, main_methods);
     buildUpdateConfiguration(sim, main_methods, config);
 
     auto &continuum_advection_step_setup = ContinuumDynamicsBuilder::addAdvectionStepSetup(sim, main_methods);
@@ -60,7 +66,8 @@ void ContinuumSimulationBuilder::buildSimulation(SPHSimulation &sim, const json 
     // including extra state variables and applying scaling
     //----------------------------------------------------------------------
     RecordingBuilder::finalizeBodyStatesRecording(sph_system, config_manager, config);
-    auto &body_state_recorder = RecordingBuilder::getBodyStatesRecording(config_manager);
+    RecordingBuilder::buildReducedQuantityRecordingIfPresent(sim, main_methods, config);
+    auto &body_state_recorder = RecordingBuilder::getBodyStatesRecording(sph_system);
     //----------------------------------------------------------------------
     //	Define time-integration method, screen out uput and observation sample rate.
     //----------------------------------------------------------------------
@@ -68,7 +75,7 @@ void ContinuumSimulationBuilder::buildSimulation(SPHSimulation &sim, const json 
     auto &continuum_acoustic_time_step = ContinuumDynamicsBuilder::addAcousticTimeStep(sim, main_methods);
     auto &solver_common_config = config_manager.getEntity<SolverCommonConfig>("SolverCommonConfig");
     auto &time_stepper = sph_solver.getTimeStepper();
-    auto &advection_step = time_stepper.addTriggerByInterval(continuum_advection_time_step.exec());
+    auto &advection_step = time_stepper.addTriggerByInterval();
     auto &state_recording_trigger = time_stepper.addTriggerByInterval(solver_common_config.output_interval_);
     time_stepper.setScreeningInterval(solver_common_config.screen_interval_);
     //----------------------------------------------------------------------
@@ -83,6 +90,7 @@ void ContinuumSimulationBuilder::buildSimulation(SPHSimulation &sim, const json 
             initialization_pipeline.run_hooks(InitializationHookPoint::InitialCondition);
             initialization_pipeline.run_hooks(InitializationHookPoint::AfterInitialCondition);
             initialization_pipeline.run_hooks(InitializationHookPoint::PreSimulationSanityCheck);
+            time_stepper.setInitialGlobalTimeStepSize(continuum_acoustic_time_step.exec());
 
             initialization_pipeline.run_hooks(InitializationHookPoint::RestartFromFile);
             initialization_pipeline.run_hooks(InitializationHookPoint::UpdateConfigurationAfterRestart);
@@ -94,6 +102,9 @@ void ContinuumSimulationBuilder::buildSimulation(SPHSimulation &sim, const json 
 
             initialization_pipeline.run_hooks(InitializationHookPoint::InitialObservation);
             body_state_recorder.writeToFile();
+
+            Real initial_advection_dt = continuum_advection_time_step.exec();
+            advection_step.resetInitialInterval(initial_advection_dt);
         });
     //----------------------------------------------------------------------
     //	Define time-integration method.
@@ -106,6 +117,14 @@ void ContinuumSimulationBuilder::buildSimulation(SPHSimulation &sim, const json 
         [&]()
         {
             Real dt = time_stepper.incrementPhysicalTime(continuum_acoustic_time_step);
+            if (time_stepper.isGlobalTimeStepSizeTooSmall(dt))
+            {
+                std::cerr << "\nError: Global time step size is too small. Simulation terminated.\n";
+                std::cerr << "\nPlease check the last body state after termination.\n";
+                body_state_recorder.writeToFile();
+                std::exit(EXIT_FAILURE);
+            }
+                        
             simulation_pipeline.run_hooks(SimulationHookPoint::BeforeMainPhysicalTimeStep);
             continuum_acoustic_step_1st_half.exec(dt);
             simulation_pipeline.run_hooks(SimulationHookPoint::BoundaryCondition);
@@ -186,8 +205,6 @@ ContinuumSolverParameters ContinuumSimulationBuilder::parseContinuumSolverParame
     if (config.contains("plastic_riemann_dissipation_factor"))
         parameters.plastic_riemann_dissipation_factor_ = scaling_config.jsonToReal(
             config.at("plastic_riemann_dissipation_factor"), "Dimensionless");
-    if (config.contains("surface_type"))
-        parameters.surface_type_ = config.at("surface_type").get<std::string>();
 
     return parameters;
 }

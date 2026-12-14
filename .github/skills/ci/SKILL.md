@@ -69,11 +69,18 @@ equivalent to the Linux native desktop and screenshot coverage.
 - In Qt desktop probes, advance the probe stage before calls that process Qt
   events. Event processing can invoke timer callbacks reentrantly and repeat
   setup actions if the state still appears to be in the prior stage.
+- For interactive shell tests, use the `interactive_stdin` fixture rather
+  than patching `sys.stdin.isatty` on the existing stream. VTK can replace
+  stdin with a wrapper whose methods are read-only, especially in desktop CI.
 - If moving real desktop coverage to Windows, macOS, or the SYCL job, configure
   and validate an appropriate display/rendering backend there; do not assume
   that running `pytest tests/` provides a display.
 - If a test is intentionally Linux-only, make that limitation explicit in the
   workflow or test configuration rather than implying it runs on every OS.
+- Cross-platform tests that mock filesystem paths should compare `Path`
+  objects, not `str(Path(...))` against POSIX literals: Windows normalizes
+  separators differently. Clear relevant environment overrides in discovery
+  tests so the intended lookup branch is exercised.
 - Preserve unrelated platform coverage when editing the workflow, and report
   clearly which jobs and platforms execute the changed tests.
 

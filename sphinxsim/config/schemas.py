@@ -943,6 +943,7 @@ class FluidBodyConfig(BaseModel):
     name: str = Field(..., min_length=1)
     material: MaterialConfig
     has_gravity: bool = Field(default=True, strict=True)
+    air_oxidation: bool = Field(default=False, strict=True)
     surface_type: Literal["free_surface", "confined", "open_boundary", "free_stream"] = "free_surface"
     particle_reserve_factor: Optional[float] = Field(default=None, gt=0)
 

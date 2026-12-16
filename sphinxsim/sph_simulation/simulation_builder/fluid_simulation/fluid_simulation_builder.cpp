@@ -9,6 +9,10 @@
 #include "sph_solver.h"
 #include "thermal_dynamics_builder.h"
 
+#ifdef SPHINXSIM_PROJECT
+#include "sphinxsim_project.h"
+#endif
+
 #include <iomanip>
 #include <iostream>
 #include <nlohmann/json.hpp>
@@ -66,6 +70,11 @@ void FluidSimulationBuilder::buildSimulation(SPHSimulation &sim, const json &con
     FluidDynamicsBuilder::buildViscousForceIfPresent(sim, main_methods);
     ThermalDynamicsBuilder::buildThermalDynamicsIfPresent(sim, main_methods);
     SolidDynamicsBuilder::buildSolidsDynamicsIfPresentInFluid(sim, main_methods);
+
+#ifdef SPHINXSIM_PROJECT
+    addAirExposureIfPresent(sph_system,sph_solver,sim.getInitializationPipeline(),sim.getSimulationPipeline(),config);
+#endif
+
     //----------------------------------------------------------------------
     // Define initial and boundary conditions, particle deletion and sorting.
     //----------------------------------------------------------------------

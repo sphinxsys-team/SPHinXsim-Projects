@@ -46,5 +46,12 @@ void addExtraInflowSpeed(
     ParticleDynamicsGroup &inflow_condition,
     const json &config);
 //=================================================================================================//
+void addAirExposureIfPresent(
+    SPHSystem &sph_system,
+    SPHSolver &sph_solver,
+    StagePipeline<InitializationHookPoint> &initialization_pipeline,
+    StagePipeline<SimulationHookPoint> &simulation_pipeline,
+    const json &config);
+//=================================================================================================//
 } // namespace SPH
 #endif // SPHINXSIM_PROJECT_H

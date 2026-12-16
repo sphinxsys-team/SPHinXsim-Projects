@@ -1,6 +1,8 @@
 #include "sphinxsys.h"
 #include "sphinxsim_project.h"
 #include "riser_check.h"
+#include "air_exposure_ck.hpp"
+#include "sph_solver.h"
 #include <nlohmann/json.hpp>
 
 #include <iostream>
@@ -123,6 +125,66 @@ void addExtraInflowSpeed(
     inflow_condition.add(&main_methods.template addStateDynamics<
                           fluid_dynamics::EmitterInflowConditionCK, CastingInflowSpeed>(
         emitter, normal_speed, triggered_speed, deceleration_time, sv_riser_lower_triggertime->Data()));
+}
+//=================================================================================================//
+void addAirExposureIfPresent(
+    SPHSystem &sph_system,SPHSolver &sph_solver,
+    StagePipeline<InitializationHookPoint> &initialization_pipeline,
+    StagePipeline<SimulationHookPoint> &simulation_pipeline,
+    const json &config)
+{
+    const auto &fluid_bodies = config.at("fluid_bodies");
+
+    if (fluid_bodies.size() != 2)
+        return;
+
+    std::string fluid_name;
+    std::string air_name;
+
+    for (const auto &body : fluid_bodies)
+    {
+        const std::string name = body.at("name").get<std::string>();
+
+        if (name == "AirBody")
+        {
+            if (!body.value("air_oxidation", false))
+                return;
+
+            air_name = name;
+        }
+        else
+        {
+            fluid_name = name;
+        }
+    }
+
+    if (fluid_name.empty() || air_name.empty())
+        return;
+
+    auto &fluid_air_relation = sph_system.getRelationByName<
+        Contact<Relation<FluidBody, FluidBody>>>(fluid_name + air_name);
+
+    auto &main_methods = sph_solver.getMainMethodContainer();
+    auto &time_stepper = sph_solver.getTimeStepper();
+
+    auto &air_exposure =main_methods.addInteractionDynamics<
+        fluid_dynamics::AirExposureCK>(fluid_air_relation);
+
+    initialization_pipeline.insert_hook(
+        InitializationHookPoint::InitialAfterLinearCorrectionMatrix,
+        [&air_exposure]()
+        {
+            air_exposure.exec(0.0);
+        });
+
+    // Accumulate air exposure time
+    simulation_pipeline.insert_hook(
+        SimulationHookPoint::CouplingSynchronization,
+        [&air_exposure, &time_stepper]()
+        {
+            Real dt = time_stepper.getGlobalTimeStepSizeWithScalingRef();
+            air_exposure.exec(dt);
+        });
 }
 //=================================================================================================//
 } // namespace SPH

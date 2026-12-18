@@ -3,6 +3,8 @@
 
 #include "base_fluid_dynamics.h"
 #include "interaction_ck.hpp"
+#include "base_body_part.h"
+#include <stdexcept>
 
 namespace SPH
 {
@@ -42,16 +44,35 @@ class AirExposureCK<Contact<Parameters...>>
       public:
         template <class ExecutionPolicy, class EncloserType>
         InteractKernel(const ExecutionPolicy &ex_policy, EncloserType &encloser)
-            : BaseDynamicsType::InteractKernel(ex_policy, encloser),
-              air_contact_(encloser.dv_air_contact_->DelegatedData(ex_policy)),
-              air_exposure_time_(encloser.dv_air_exposure_time_->DelegatedData(ex_policy)) {}
+        : BaseDynamicsType::InteractKernel(ex_policy, encloser),
+        air_contact_(encloser.dv_air_contact_->DelegatedData(ex_policy)),
+        air_exposure_time_(encloser.dv_air_exposure_time_->DelegatedData(ex_policy))
+        {
+            // Get emitter oriented box
+            for (auto *part :
+                 encloser.getBaseParticles().getBodyPartsByParticle())
+            {
+                if (auto *box = dynamic_cast<OrientedBoxByParticle *>(part))
+                {
+                    if (emitter_)
+                        throw std::runtime_error("Multiple particle-based boxes.");
+
+                    emitter_ = box->svOrientedBox()->DelegatedData(ex_policy);
+                }
+            }
+        }
 
         void interact(size_t index_i, Real dt = 0.0)
         {
             if (this->hasNeighbor(index_i))
             {
                 air_contact_[index_i] = 1;
-                air_exposure_time_[index_i] += dt;
+
+                if (!emitter_ ||
+                    !emitter_->checkContain(this->src_pos_[index_i]))
+                {
+                    air_exposure_time_[index_i] += dt;
+                }
             }
             else
             {
@@ -62,6 +83,7 @@ class AirExposureCK<Contact<Parameters...>>
       protected:
         int *air_contact_;
         Real *air_exposure_time_;
+        OrientedBox *emitter_ = nullptr;
     };
 
   protected:

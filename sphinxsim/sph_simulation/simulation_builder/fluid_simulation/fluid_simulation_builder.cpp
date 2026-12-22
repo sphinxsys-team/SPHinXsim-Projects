@@ -37,7 +37,6 @@ void FluidSimulationBuilder::buildSimulation(SPHSimulation &sim, const json &con
     // Define the main numerical methods used in the simulation.
     //----------------------------------------------------------------------
     auto &main_methods = sph_solver.getMainMethodContainer();
-    RecordingBuilder::createBodyStatesRecording(sph_system, main_methods);
     // Relations (inner + contacts, fluid and solid) are built by the shared
     // update-configuration step and registered for per-step updates, then
     // retrieved by name where needed below.
@@ -78,7 +77,7 @@ void FluidSimulationBuilder::buildSimulation(SPHSimulation &sim, const json &con
     //----------------------------------------------------------------------
     // Define initial and boundary conditions, particle deletion and sorting.
     //----------------------------------------------------------------------
-    SolidDynamicsBuilder::buildSimbodyConstraitsIfPresent(sim, main_methods);
+    SolidDynamicsBuilder::buildSimbodyConstraintsIfPresent(sim, main_methods);
     ConstraintBuilder::buildExtraConstraintsIfPresent(sim, main_methods, config);
     buildInitialConditionIfPresent(sim, main_methods, config);
     buildRestartFromFileIfPresent(sim, main_methods, config);
@@ -88,10 +87,10 @@ void FluidSimulationBuilder::buildSimulation(SPHSimulation &sim, const json &con
     //----------------------------------------------------------------------
     // Define state recording for visualization the simulation results.
     //----------------------------------------------------------------------
-    RecordingBuilder::finalizeBodyStatesRecording(sph_system, config_manager, config);
+    auto &body_state_recorder = RecordingBuilder::buildBodyStatesRecording(
+        sph_system, main_methods, config_manager, config);
     RecordingBuilder::buildObservationIfPresent(sim, main_methods, config);
     RecordingBuilder::buildReducedQuantityRecordingIfPresent(sim, main_methods, config);
-    auto &body_state_recorder = RecordingBuilder::getBodyStatesRecording(sph_system);
     //----------------------------------------------------------------------
     //	Define time integration method, screen output and observation sample rate.
     //----------------------------------------------------------------------
@@ -126,6 +125,7 @@ void FluidSimulationBuilder::buildSimulation(SPHSimulation &sim, const json &con
 
             initialization_pipeline.run_hooks(InitializationHookPoint::InitialObservation);
             body_state_recorder.writeToFile();
+            initialization_pipeline.run_hooks(InitializationHookPoint::InitialOtherStateRecording);
 
             Real initial_advection_dt = fluid_advection_time_step.exec();
             advection_step.resetInitialInterval(initial_advection_dt);
@@ -183,6 +183,7 @@ void FluidSimulationBuilder::buildSimulation(SPHSimulation &sim, const json &con
                 if (state_recording_trigger())
                 {
                     body_state_recorder.writeToFile();
+                    simulation_pipeline.run_hooks(SimulationHookPoint::OtherStateRecording);
                 }
 
                 simulation_pipeline.run_hooks(SimulationHookPoint::ParticleCreation);

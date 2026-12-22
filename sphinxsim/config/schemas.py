@@ -203,13 +203,14 @@ class TransformConfig(BaseModel):
 
 class PrimitiveConfig(BaseModel):
     name: str = Field(..., min_length=1)
-    type: Literal["box", "bounding_box", "circle"]
+    type: Literal["box", "bounding_box", "circle", "cylinder"]
     half_size: Optional[List[float]] = Field(default=None, min_length=2, max_length=3)
     transform: Optional[TransformConfig] = None
     lower_bound: Optional[List[float]] = Field(default=None, min_length=2, max_length=3)
     upper_bound: Optional[List[float]] = Field(default=None, min_length=2, max_length=3)
     center: Optional[List[float]] = Field(default=None, min_length=2, max_length=2)
     radius: Optional[float] = Field(default=None, gt=0)
+    half_height: Optional[float] = Field(default=None, gt=0)
     resolution: Optional[int] = Field(default=None, gt=0)
 
     @model_validator(mode="after")
@@ -222,8 +223,11 @@ class PrimitiveConfig(BaseModel):
                 raise ValueError("bounding_box primitive requires lower_bound and upper_bound")
             if len(self.lower_bound) != len(self.upper_bound):
                 raise ValueError("bounding_box primitive dimensionality must match")
-        elif self.center is None or self.radius is None or self.resolution is None:
-            raise ValueError("circle primitive requires center, radius and resolution")
+        elif self.type == "circle":
+            if self.center is None or self.radius is None or self.resolution is None:
+                raise ValueError("circle primitive requires center, radius and resolution")
+        elif self.radius is None or self.half_height is None or self.transform is None:
+            raise ValueError("cylinder primitive requires radius, half_height and transform")
         return self
 
 
@@ -395,8 +399,10 @@ class ShapeConfig(BaseModel):
             return self
 
         if self.type == BodyShapeType.CYLINDER:
-            if self.radius is None or self.half_height is None or self.transform is None:
-                raise ValueError("cylinder shape requires radius, half_height and transform")
+            if not self.primitive and (
+                self.radius is None or self.half_height is None or self.transform is None
+            ):
+                raise ValueError("cylinder shape requires primitive or radius, half_height and transform")
             return self
 
         if self.type == BodyShapeType.TRIANGLE_MESH:
@@ -617,6 +623,7 @@ class VariableConfig(BaseModel):
 class ObserverConfig(BaseModel):
     name: str = Field(..., min_length=1)
     observed_body: str = Field(..., min_length=1)
+    type: Literal["Eulerian", "Lagrangian", "Proxy"] = "Eulerian"
     variable: VariableConfig
     positions: List[List[float]] = Field(default_factory=list)
 
@@ -708,21 +715,22 @@ class ThermalBoundaryType(str, Enum):
     ROBIN = "Robin"
 
 
-class ThermalPropertiesConfig(BaseModel):
-    thermal_conductivity: Optional[float] = Field(default=None, gt=0)
-    volumetric_heat_capacity: Optional[float] = Field(default=None, gt=0)
-    thermal_boundary: Optional[ThermalBoundaryType] = None
+class ThermalContactConfig(BaseModel):
+    body_name: str
+    thermal_boundary: ThermalBoundaryType
+    heat_transfer_coefficient: Optional[float] = None
 
     @model_validator(mode="after")
-    def _validate_thermal_mode(self) -> "ThermalPropertiesConfig":
-        if self.thermal_boundary is not None:
-            return self
-
-        if self.thermal_conductivity is None or self.volumetric_heat_capacity is None:
-            raise ValueError(
-                "thermal_properties requires thermal_boundary or both thermal_conductivity and volumetric_heat_capacity"
-            )
+    def _validate_thermal_contact(self) -> "ThermalContactConfig":
+        if self.thermal_boundary == ThermalBoundaryType.ROBIN and self.heat_transfer_coefficient is None:
+            raise ValueError("Robin boundary requires heat_transfer_coefficient")
         return self
+
+
+class ThermalPropertiesConfig(BaseModel):
+    thermal_conductivity: float = Field(..., gt=0)
+    volumetric_heat_capacity: float = Field(..., gt=0)
+    contact_body: List[ThermalContactConfig] = Field(default_factory=list)
 
 
 class MultiSpeciesPhaseMaterialConfig(BaseModel):
@@ -1524,10 +1532,14 @@ class SimulationConfig(BaseModel):
                                 "riser_check.target_body must reference an existing fluid body"
                             )
         # Observer references
-        observed_names = fluid_names | {body.name for body in self.continuum_bodies}
+        observed_names = (
+            fluid_names
+            | {body.name for body in self.continuum_bodies}
+            | {body.name for body in self.solid_bodies}
+        )
         for observer in self.observers:
             if observer.observed_body not in observed_names:
-                raise ValueError("observer observed_body must reference an existing fluid/continuum body")
+                raise ValueError("observer observed_body must reference an existing fluid/continuum/solid body")
 
         # Body-constraint references
         real_body_names = {body.name for body in self.continuum_bodies} | {body.name for body in self.solid_bodies}
@@ -1631,6 +1643,8 @@ class SimulationConfig(BaseModel):
                 raise ValueError("triangle_mesh shapes are 3D-only; use 2D shapes for 2D configurations")
             if any(shape.type == BodyShapeType.CYLINDER for shape in self.geometries.shapes):
                 raise ValueError("cylinder shapes are 3D-only; use 2D shapes for 2D configurations")
+            if any(primitive.type == "cylinder" for primitive in self.geometries.primitives):
+                raise ValueError("cylinder primitives are 3D-only; use 2D primitives for 2D configurations")
 
         all_plastic_continuum = bool(self.continuum_bodies) and all(
             body.material.type == MaterialType.PLASTIC_CONTINUUM

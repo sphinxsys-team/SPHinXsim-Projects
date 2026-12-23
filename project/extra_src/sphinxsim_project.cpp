@@ -55,7 +55,7 @@ bool addExtraMaterial(EntityManager &config_manager, SPHBody &sph_body,
 //=================================================================================================//
 void addExtraEmitterFeatures(
     EntityManager &config_manager, MainMethods &main_methods,
-    FluidBody &fluid_body, FluidSolverConfig &fluid_solver_config,
+    FluidBody &fluid_body, EmitterConfig &emitter_config,
     StagePipeline<SimulationHookPoint> &simulation_pipeline,
     const json &config)
 {
@@ -79,7 +79,7 @@ void addExtraEmitterFeatures(
         simulation_pipeline.insert_hook(
             SimulationHookPoint::AfterUpdateConfiguration,
             [&riser_fluid_height,
-             &fluid_solver_config,
+             &emitter_config,
              sv_riser_lower_triggertime,
              sv_riser_top_time,
              sv_physical_time,
@@ -98,10 +98,9 @@ void addExtraEmitterFeatures(
                 {
                     sv_riser_top_time->setValue(sv_physical_time->getValue());
                 }
-                if (fluid_solver_config.emitter_on_ &&
-                    current_height >= riser_top_height)
+                if (emitter_config.emitter_on_ && current_height >= riser_top_height)
                 {
-                    fluid_solver_config.emitter_on_ = false;
+                    emitter_config.emitter_on_ = false;
 
                     std::cerr << "Emitter stopped." << std::endl;
                 }

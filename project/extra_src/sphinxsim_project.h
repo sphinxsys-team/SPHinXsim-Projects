@@ -32,12 +32,13 @@ bool addExtraSolidRelaxation1stHalf(
     MainMethods &main_methods, InnerRelationType &inner_relation);
 //=================================================================================================//
 class FluidBody;
-struct FluidSolverConfig;
+struct EmitterConfig;
 
 void addExtraEmitterFeatures(
     EntityManager &config_manager, MainMethods &main_methods,
-    FluidBody &fluid_body, FluidSolverConfig &fluid_solver_config,
-    StagePipeline<SimulationHookPoint> &simulation_pipeline,const json &config);
+    FluidBody &fluid_body, EmitterConfig &emitter_config,
+    StagePipeline<SimulationHookPoint> &simulation_pipeline,
+    const json &config);
 //=================================================================================================//
 class OrientedBoxByParticle;
 void addExtraInflowSpeed(

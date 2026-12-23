@@ -229,8 +229,9 @@ void FluidDynamicsBuilder::addBoundaryCondition(
         }
 
 #ifdef SPHINXSIM_PROJECT
-        addExtraEmitterFeatures(config_manager, main_methods, fluid_body, fluid_solver_config, simulation_pipeline, config);
+        addExtraEmitterFeatures(config_manager, main_methods, fluid_body,emitter_config, simulation_pipeline, config);
 #endif
+
         assignSupplementaryConditions(
             emitter, inflow_condition, config_manager, main_methods, config);
 

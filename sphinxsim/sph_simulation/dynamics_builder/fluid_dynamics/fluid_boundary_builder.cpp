@@ -174,7 +174,7 @@ void FluidDynamicsBuilder::addBoundaryCondition(
                 auto &contact_relation = sph_system.getRelationByName<
                     Contact<Relation<FluidBody, SolidBody>>>(relation_name);
                 bounding.add(&main_methods.template addInteractionDynamicsOneLevel<
-                                    BoundingFromWallCK>(contact_relation));
+                              BoundingFromWallCK>(contact_relation));
             }
 
             if (!bounding.hasDynamics())
@@ -199,6 +199,8 @@ void FluidDynamicsBuilder::addBoundaryCondition(
     if (type == "emitter")
     { // must be oriented box for emitter
         auto &emitter = fluid_body.addBodyPart<OrientedBoxByParticle>(oriented_box);
+        auto &emitter_config = *config_manager.emplaceEntity<EmitterConfig>(
+            "EmitterConfig" + oriented_box_name);
         auto &inflow_condition = main_methods.addParticleDynamicsGroup();
         if (config.contains("inflow_speed"))
         {
@@ -220,11 +222,10 @@ void FluidDynamicsBuilder::addBoundaryCondition(
         auto &injection = main_methods.template addStateDynamics<
             EmitterInflowInjectionCK>(emitter);
 
-        fluid_solver_config.emitter_on_ = true; // enable emitter
         if (config.contains("on_schedule"))
         {
             SimulationBuilder::parseScheduledEvents(
-                sim, config.at("on_schedule"), fluid_solver_config.emitter_on_);
+                sim, config.at("on_schedule"), emitter_config.emitter_on_);
         }
 
 #ifdef SPHINXSIM_PROJECT
@@ -235,12 +236,12 @@ void FluidDynamicsBuilder::addBoundaryCondition(
 
         initialization_pipeline.insert_hook(
             InitializationHookPoint::InitialCondition, [&]()
-            { if(fluid_solver_config.emitter_on_)
+            { if(emitter_config.emitter_on_)
                   inflow_condition.exec(); });
 
         simulation_pipeline.insert_hook(
             SimulationHookPoint::BoundaryCondition, [&]()
-            { if(fluid_solver_config.emitter_on_)
+            { if(emitter_config.emitter_on_)
                   inflow_condition.exec(); });
 
         initialization_pipeline.insert_hook(
@@ -253,12 +254,12 @@ void FluidDynamicsBuilder::addBoundaryCondition(
 
         simulation_pipeline.insert_hook(
             SimulationHookPoint::PositionConstraint, [&]()
-            { if(!fluid_solver_config.emitter_on_)
+            { if(!emitter_config.emitter_on_)
                     fix_constraint.exec(); });
 
         simulation_pipeline.insert_hook(
             SimulationHookPoint::ParticleCreation, [&]()
-            { if(fluid_solver_config.emitter_on_)
+            { if(emitter_config.emitter_on_)
                 injection.exec(); });
 
         return;

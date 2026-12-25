@@ -14,6 +14,7 @@
 #include <fstream>
 #include <iostream>
 #include <nlohmann/json.hpp>
+#include <stdexcept>
 
 namespace SPH
 {
@@ -35,10 +36,19 @@ Rotation getRotationFromXAxis(const Vecd &direction)
 }
 #endif
 //=================================================================================================//
-GeometryBuilder::GeometryBuilder(const fs::path &config_path)
+GeometryBuilder::GeometryBuilder(const fs::path &config_path, const fs::path &output_root)
     : config_path_(config_path)
 {
-    IO::initEnvironment();
+    if (output_root.empty())
+    {
+        throw std::invalid_argument("GeometryBuilder requires a non-empty output_root");
+    }
+    IOEnvironment &io_env = IO::initEnvironment(output_root, true, false);
+    io_env.resetInputFolder((config_path_.parent_path()).string(), true);
+    if (!IO::hasLogger())
+    {
+        IO::resetLogger(output_root / "sphinxsys.log", false);
+    }
 }
 //=================================================================================================//
 GeometryBuilder::~GeometryBuilder() = default;
@@ -52,6 +62,10 @@ void GeometryBuilder::resetInOutputRoot(const fs::path &output_root)
     }
     io_env.resetOutputFolder((output_root / "output").string(), true);
     io_env.resetInputFolder((config_path_.parent_path()).string(), true);
+    if (!IO::hasLogger())
+    {
+        IO::resetLogger(output_root / "sphinxsys.log", false);
+    }
 }
 //=================================================================================================//
 void GeometryBuilder::buildGeometries()
@@ -105,8 +119,6 @@ void GeometryBuilder::createGeometries(EntityManager &config_manager, const json
 {
     auto &scaling_config = config_manager.getEntity<ScalingConfig>("ScalingConfig");
     Real scaling_factor = scaling_config.getScalingRef("Length");
-    SystemDomainConfig &system_domain_config =
-        *config_manager.emplaceEntity<SystemDomainConfig>("SystemDomainConfig");
 
     if (config.contains("primitives"))
     {
@@ -118,17 +130,20 @@ void GeometryBuilder::createGeometries(EntityManager &config_manager, const json
 
     fs::remove(fs::path(IO::getEnvironment().OutputFolder()) / "geometry-surfaces.json");
     GeometrySurfaceExporter surface_exporter;
+
     UnsignedInt shape_count = 0;
+    SystemDomainConfig &system_domain_config = *config_manager.emplaceEntity<
+        SystemDomainConfig>("SystemDomainConfig");
     for (const auto &geo : config.at("shapes"))
     {
         Shape *shape = addShape(scaling_config, config_manager, geo);
         config_manager.addEntity<Shape>(shape->Name(), shape);
         BoundingBoxd shape_bounds = shape->getBounds();
-        system_domain_config.updateSystemDomain(shape_bounds);
         if (shape_count == 0)
         {
             system_domain_config = parseSystemDomainConfig(shape_bounds, scaling_config, config);
         }
+        system_domain_config.updateSystemDomain(shape_bounds);
         surface_exporter.add(*shape, geo, scaling_config, system_domain_config);
         shape_count++;
     }
@@ -173,7 +188,12 @@ void GeometryBuilder::addPrimitive(
         return;
     }
 #else
-    // 3d-only primitives
+    if (type == "cylinder")
+    {
+        TransformGeometryCylinder cylinder = parseCylinder(scaling_config, config);
+        config_manager.emplaceEntity<TransformGeometryCylinder>(name, cylinder);
+        return;
+    }
 #endif
 
     throw std::runtime_error(
@@ -213,17 +233,28 @@ TransformGeometryBox GeometryBuilder::fetch_or_parseBox(
 {
     if (config.contains("primitive"))
     {
-        return TransformGeometryBox(config_manager.getEntity<TransformGeometryBox>(
-            config.at("primitive").get<std::string>()));
+        std::string primitive_name = config.at("primitive").get<std::string>();
+
+        if (config_manager.hasEntity<TransformGeometryBox>(primitive_name))
+        {
+            return TransformGeometryBox(
+                config_manager.getEntity<TransformGeometryBox>(primitive_name));
+        }
+#ifdef SPHINXSYS_3D
+        if (config_manager.hasEntity<TransformGeometryCylinder>(primitive_name))
+        {
+            auto &cylinder =
+                config_manager.getEntity<TransformGeometryCylinder>(primitive_name);
+            return TransformGeometryBox(
+                cylinder.getTransform(), cylinder.getCircumscribedGeometricBox());
+        }
+#endif
     }
-    else
-    {
-        return parseBox(scaling_config, config);
-    }
+    return parseBox(scaling_config, config);
 }
 //=================================================================================================//
 #ifdef SPHINXSYS_2D
-CircleConfig GeometryBuilder::fectch_or_parseCircleConfig(
+CircleConfig GeometryBuilder::fetch_or_parseCircleConfig(
     const ScalingConfig &scaling_config, EntityManager &config_manager, const json &config)
 {
     if (config.contains("primitive"))
@@ -238,6 +269,15 @@ CircleConfig GeometryBuilder::fectch_or_parseCircleConfig(
 }
 //=================================================================================================//
 #else
+TransformGeometryCylinder GeometryBuilder::parseCylinder(
+    const ScalingConfig &scaling_config, const json &config)
+{
+    Real radius = scaling_config.jsonToReal(config.at("radius"), "Length");
+    Real half_height = scaling_config.jsonToReal(config.at("half_height"), "Length");
+    Transform transform = scaling_config.jsonToTransform(config.at("transform"));
+    return TransformGeometryCylinder(transform, radius, half_height);
+}
+//=================================================================================================//
 TransformGeometryCylinder GeometryBuilder::fetch_or_parseCylinder(
     const ScalingConfig &scaling_config, EntityManager &config_manager, const json &config)
 {
@@ -248,10 +288,7 @@ TransformGeometryCylinder GeometryBuilder::fetch_or_parseCylinder(
     }
     else
     {
-        Real radius = scaling_config.jsonToReal(config.at("radius"), "Length");
-        Real half_height = scaling_config.jsonToReal(config.at("half_height"), "Length");
-        Transform transform = scaling_config.jsonToTransform(config.at("transform"));
-        return TransformGeometryCylinder(transform, radius, half_height);
+        return parseCylinder(scaling_config, config);
     }
 }
 #endif
@@ -268,7 +305,7 @@ SystemDomainConfig GeometryBuilder::parseSystemDomainConfig(
         first_shape_bound, scaling_config, config.at("global_resolution"));
 
 #if SPHINXSYS_USE_FLOAT
-    if (std::pow(system_config.particle_spacing_, Dimensions) < 1.0e-6)
+    if (math::pow(system_config.particle_spacing_, Dimensions) < 1.0e-6)
     {
         std::cout << "\n------------------------------------------------------------" << std::endl;
         std::cout << "Error: particle spacing is too small for float precision!" << std::endl;
@@ -350,7 +387,7 @@ MultiPolygon GeometryBuilder::parseMultiPolygon(
     if (polygon_type == "circle")
     {
         CircleConfig circle_config =
-            fectch_or_parseCircleConfig(scaling_config, config_manager, config);
+            fetch_or_parseCircleConfig(scaling_config, config_manager, config);
         multi_polygon.addCircle(
             circle_config.center_, circle_config.radius_, circle_config.resolution_, GeometricOps::add);
         return multi_polygon;
@@ -544,6 +581,7 @@ Shape *GeometryBuilder::addShape(
         scale /= scaling_factor;
         TriangleMeshShapeSTL *shape = config_manager.emplaceEntity<TriangleMeshShapeSTL>(
             name, config.at("file_name").get<std::string>(), transform, scale, name);
+        config_manager.addEntity<TriangleMeshShape>(name, shape);
         shape->writTriangleMeshShapeToVtp(Transform(), scaling_factor);
         return shape;
     }

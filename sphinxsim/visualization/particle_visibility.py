@@ -84,7 +84,7 @@ _PARTICLE_PALETTES = {
 }
 
 
-def _particle_spacing(mesh: Any, config: Any) -> float:
+def _configured_particle_spacing(config: Any) -> float | None:
     geometries = getattr(config, "geometries", None) if config is not None else None
     global_resolution = (
         getattr(geometries, "global_resolution", None) if geometries is not None else None
@@ -96,6 +96,30 @@ def _particle_spacing(mesh: Any, config: Any) -> float:
     )
     if spacing is not None:
         return float(spacing)
+
+    count = (
+        getattr(global_resolution, "characteristic_length_particles", None)
+        if global_resolution is not None
+        else None
+    )
+    if count is not None:
+        characteristic_length = next(
+            (
+                float(dimension.value)
+                for dimension in (getattr(config, "characteristic_dimensions", None) or ())
+                if getattr(dimension.name, "value", dimension.name) == "Length"
+            ),
+            None,
+        )
+        if characteristic_length is not None:
+            return characteristic_length / int(count)
+    return None
+
+
+def _particle_spacing(mesh: Any, config: Any) -> float:
+    spacing = _configured_particle_spacing(config)
+    if spacing is not None:
+        return spacing
 
     bounds = mesh.bounds
     extents = [abs(float(bounds[i + 1]) - float(bounds[i])) for i in (0, 2, 4)]
@@ -109,16 +133,7 @@ def _particle_spacing(mesh: Any, config: Any) -> float:
 
 def _sphere_splat_radius(mesh: Any, config: Any, body: str | None = None) -> float:
     spacing = _particle_spacing(mesh, config)
-    geometries = getattr(config, "geometries", None) if config is not None else None
-    global_resolution = (
-        getattr(geometries, "global_resolution", None) if geometries is not None else None
-    )
-    configured_spacing = (
-        getattr(global_resolution, "particle_spacing", None)
-        if global_resolution is not None
-        else None
-    )
-    if configured_spacing is not None and body is not None:
+    if _configured_particle_spacing(config) is not None and body is not None:
         generation = getattr(config, "particle_generation", None)
         for body_config in getattr(generation, "bodies", ()):
             if getattr(body_config, "name", None) != body:
@@ -2170,9 +2185,9 @@ def install_particle_menu(widget: Any, controller: ParticleVisibility) -> Any:
                 buttons.accepted.connect(dialog.accept)
                 buttons.rejected.connect(dialog.reject)
                 layout.addRow(buttons)
-                from sphinxsim.json_editor.editor import _set_windows_dark_title_bar
+                from sphinxsim.ui.theme import set_windows_title_bar_theme
 
-                _set_windows_dark_title_bar(dialog)
+                set_windows_title_bar_theme(dialog)
                 if dialog.exec() == QtWidgets.QDialog.DialogCode.Accepted:
                     controller.set_scalar_bar_font_size(bar_key, spin.value())
 
@@ -2299,55 +2314,9 @@ def install_particle_menu(widget: Any, controller: ParticleVisibility) -> Any:
                 dialog = QtWidgets.QDialog(widget)
                 dialog.setObjectName("sphinxsim-particle-clip-plane-dialog")
                 dialog.setWindowTitle(f"Clip body: {body}")
-                dialog.setStyleSheet("""
-                    QDialog#sphinxsim-particle-clip-plane-dialog {
-                        background: #202329;
-                        color: #e6e8ec;
-                    }
-                    QLabel, QCheckBox {
-                        color: #e6e8ec;
-                    }
-                    QDoubleSpinBox {
-                        min-height: 22px;
-                        padding: 2px 6px;
-                        border: 1px solid #4b515c;
-                        border-radius: 3px;
-                        background: #181a1f;
-                        color: #e6e8ec;
-                    }
-                    QDoubleSpinBox:focus {
-                        border-color: #5794cf;
-                    }
-                    QCheckBox {
-                        spacing: 8px;
-                    }
-                    QCheckBox::indicator {
-                        width: 14px;
-                        height: 14px;
-                        border: 1px solid #4b515c;
-                        background: #181a1f;
-                    }
-                    QCheckBox::indicator:checked {
-                        background: #315f8c;
-                        border-color: #5794cf;
-                    }
-                    QPushButton {
-                        min-width: 56px;
-                        padding: 5px 10px;
-                        border: 1px solid #4a505b;
-                        border-radius: 3px;
-                        background: #24272d;
-                        color: #e6e8ec;
-                    }
-                    QPushButton:hover {
-                        background: #30343c;
-                        border-color: #75a9d0;
-                    }
-                    QPushButton:pressed {
-                        background: #315f8c;
-                        border-color: #80bde8;
-                    }
-                """)
+                from sphinxsim.ui.theme import clip_plane_dialog_stylesheet
+
+                dialog.setStyleSheet(clip_plane_dialog_stylesheet())
                 layout = QtWidgets.QFormLayout(dialog)
                 fields: dict[str, QtWidgets.QDoubleSpinBox] = {}
                 for vector_name, vector, limit in (
@@ -2395,9 +2364,9 @@ def install_particle_menu(widget: Any, controller: ParticleVisibility) -> Any:
                 buttons.accepted.connect(dialog.accept)
                 buttons.rejected.connect(dialog.reject)
                 layout.addRow(buttons)
-                from sphinxsim.json_editor.editor import _set_windows_dark_title_bar
+                from sphinxsim.ui.theme import set_windows_title_bar_theme
 
-                _set_windows_dark_title_bar(dialog)
+                set_windows_title_bar_theme(dialog)
                 if dialog.exec() != QtWidgets.QDialog.DialogCode.Accepted:
                     return
                 try:
@@ -2463,9 +2432,9 @@ def install_particle_menu(widget: Any, controller: ParticleVisibility) -> Any:
                 buttons.accepted.connect(dialog.accept)
                 buttons.rejected.connect(dialog.reject)
                 layout.addRow(buttons)
-                from sphinxsim.json_editor.editor import _set_windows_dark_title_bar
+                from sphinxsim.ui.theme import set_windows_title_bar_theme
 
-                _set_windows_dark_title_bar(dialog)
+                set_windows_title_bar_theme(dialog)
                 if dialog.exec() != QtWidgets.QDialog.DialogCode.Accepted:
                     return
                 if scene_key != controller.scene_key or body not in controller.bodies:

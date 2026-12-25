@@ -121,7 +121,7 @@ void SolidDynamicsBuilder::buildSolidsDynamicsIfPresentInFluid(
     }
 }
 //=================================================================================================//
-void SolidDynamicsBuilder::buildSimbodyConstraitsIfPresent(
+void SolidDynamicsBuilder::buildSimbodyConstraintsIfPresent(
     SPHSimulation &sim, MainMethods &main_methods)
 {
     auto &sph_system = sim.getSPHSystem();
@@ -179,9 +179,11 @@ void SolidDynamicsBuilder::buildSimbodyConstraitsIfPresent(
         config_manager.entitiesWith<SolidBodyPartForSimbodyCK>();
     for (auto &body_part : all_constrained_body_parts)
     {
-        simbody_constraints.add(
-            &main_methods.template addStateDynamics<
-                solid_dynamics::ConstraintBodyPartBySimBodyCK>(*body_part, simbody_system));
+        auto &body_part_constraint = main_methods.template addStateDynamics<
+            solid_dynamics::ConstraintBodyPartBySimBodyCK>(*body_part, simbody_system);
+        config_manager.addEntity<SingleVariable<SimbodyState>>(
+            body_part->Name(), body_part_constraint.svSimbodyState());
+        simbody_constraints.add(&body_part_constraint);
     }
 
     simulation_pipeline.insert_hook(

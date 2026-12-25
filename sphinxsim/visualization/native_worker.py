@@ -232,11 +232,14 @@ class SubprocessSPHSimulation:
         runtime_config_path: Path,
         vtp_output_dir: Path,
         project_root: Path,
+        *,
+        keep_existing: bool = False,
     ) -> None:
         self._ndim = int(ndim)
         self._runtime_config_path = Path(runtime_config_path)
         self._vtp_output_dir = Path(vtp_output_dir)
         self._project_root = Path(project_root)
+        self._keep_existing = bool(keep_existing)
         self._client: _NativeWorkerClient | None = None
 
     def build_and_generate_particles(
@@ -253,6 +256,7 @@ class SubprocessSPHSimulation:
                 ndim=self._ndim,
                 config_path=str(self._runtime_config_path),
                 output_dir=str(self._vtp_output_dir),
+                keep_existing=self._keep_existing,
             )
             return _deserialize_bounds(resp.get("bounds"))
         except Exception:
@@ -338,8 +342,9 @@ def _worker_main() -> int:
         try:
             if op == "build_geometries":
                 sph = load_sphinxsys_core_nd(int(cmd["ndim"]))
-                builder = sph.GeometryBuilder(str(cmd["config_path"]))
-                builder.resetInOutputRoot(str(cmd["output_dir"]))
+                builder = sph.GeometryBuilder(
+                    str(cmd["config_path"]), str(cmd["output_dir"])
+                )
                 builder.buildGeometries()
                 try:
                     bounds = _serialize_bounds(builder.getShapeBounds())
@@ -348,8 +353,11 @@ def _worker_main() -> int:
                 _write_atomic_json(response_file, {"ok": True, "bounds": bounds})
             elif op == "generate_particles":
                 sph = load_sphinxsys_core_nd(int(cmd["ndim"]))
-                sim = sph.SPHSimulation(str(cmd["config_path"]))
-                sim.resetOutputRoot(str(cmd["output_dir"]))
+                sim = sph.SPHSimulation(
+                    str(cmd["config_path"]),
+                    str(cmd["output_dir"]),
+                    bool(cmd.get("keep_existing", False)),
+                )
                 sim.buildGeometries()
                 sim.generateParticles()
                 try:

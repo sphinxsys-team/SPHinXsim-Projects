@@ -3,6 +3,8 @@
 #include "base_body.hpp"
 #include "sphinxsys_entity.h"
 
+#include <nlohmann/json.hpp>
+
 namespace SPH
 {
 //=================================================================================================//

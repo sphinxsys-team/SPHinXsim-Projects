@@ -80,33 +80,29 @@
     ]
   },
   "particle_generation": {
-    "build_and_run": true,
-    "settings": {
-      "bodies": [
-        {
-          "name": "WaterBody",
-          "relaxation": { "level_set": { "shape": "WaterDomain" }, "dependent_bodies": ["FishBody"] }
-        },
-        {
-          "name": "FishBody",
-          "solid_body": {},
-          "adaptation_ratios": [1.15, 2.0]
-        }
-      ],
-      "relaxation_parameters": { "total_iterations": 1000 }
-    }
+    "bodies": [
+      {
+        "name": "WaterBody",
+        "relaxation": { "level_set": { "shape": "WaterDomain" }, "dependent_bodies": ["FishBody"] }
+      },
+      {
+        "name": "FishBody",
+        "solid_body": { "refinement_to_global": 2.0 }
+      }
+    ],
+    "relaxation_parameters": { "total_iterations": 1000 }
   },
   "fluid_bodies": [
     {
       "name": "WaterBody",
       "material": { "type": "weakly_compressible_fluid", "density": 1000.0, "viscosity": 0.01 },
-      "particle_reserve_factor": 0.8
+      "particle_reserve_factor": 0.8,
+      "surface_type": "open_boundary"
     }
   ],
   "solid_bodies": [
     {
       "name": "FishBody",
-      "adaptation_ratios": [1.15, 2.0],
       "material": {
         "type": "composite_solid",
         "density": 1050.0,
@@ -188,7 +184,6 @@
     "fluid_dynamics": {
       "acoustic_cfl": 0.6,
       "advection_cfl": 0.25,
-      "surface_type": "open_boundary",
       "kernel_correction": "none",
       "particle_sort_frequency": 100
     }

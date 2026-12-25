@@ -1,310 +1,371 @@
-# Visualization
+# Visualization & Blender Cycles Rendering
 
-SPHinXsim includes a pre-run configuration visualizer that renders your simulation
-setup — geometries, bodies, boundary conditions, and physics annotations — before
-the expensive C++ solver starts.  This lets you catch setup mistakes early and build
-an intuitive picture of what the simulation will run.
+SPHinXsim provides complementary visualization layers:
+
+1. **Interactive Qt/PyVista Preview & Inspector**: Pre-run geometry, boundary-condition annotations, particle generation/relaxation, live solver VTP streaming (`--watch`, `continue-to-run`), docked JSON property editing, and particle styling.
+2. **Interactive Time-Series Analysis**: In the shell, `plot` opens saved observer and reduced-quantity `.dat` recordings in a full-size tab alongside the spatial preview, without mixing their time axis into the 3D scene.
+3. **High-Quality Blender Cycles & Scene Bundles**: Isolated, path-traced scientific rendering (`--renderer cycles`) and portable `scene.json` + `.bin` bundle export (`--save-bundle`) that work across workstations and headless compute nodes.
+
+---
 
 ## Requirements
 
-PyVista is required:
+* **Interactive preview & VTK screenshots**: Install the `visualization` extra (`pyvista`, `pyvistaqt`, `matplotlib`, `vtk`):
+  ```bash
+  python -m pip install -e ".[visualization]"
+  ```
+  (`PySide6` and `qtpy` are installed with base `sphinxsim`.)
+* **Headless results without Qt**: Install the `results` extra (`vtk`, `manifold3d`).
+* **Animation video encoding (`--video FILE`)**: Install `ffmpeg` and ensure it is on `PATH`, or pass `--ffmpeg /path/to/ffmpeg`. This is required for both VTK and Blender Cycles MP4 output. PNG-only output remains available with `--sequence-dir DIR` and does not require `ffmpeg`.
+* **Compiled C++ bindings (`_sphinxsys_core_2d` / `_sphinxsys_core_3d`)**: Required for `buildGeometries()` and `generateParticles()`.
+* **Blender Cycles rendering (`--renderer cycles`)**: Install [Blender](https://www.blender.org/) 3.6 LTS or later and ensure `blender` is on `PATH` (or set `SPHINXSIM_BLENDER_EXECUTABLE=/path/to/blender`, or pass `--blender PATH`). `SPHINXSIM_CYCLES_DEVICE=AUTO` is the default: Blender 5+ automatically probes and uses a compatible GPU; older Blender releases default to CPU. Set it to `GPU` to force probing or `CPU` to disable GPU use. If a render-device or denoiser backend fails, the worker retries once on CPU without denoising.
+* **Portable Cycles bundle export (`--save-bundle DIR`)**: Works with base `sphinxsim` alone—no Blender or PyVista installation required.
+
+---
+
+## Pre-Run Geometry & Boundary-Condition Preview
 
 ```bash
-pip install sphinxsim[visualization]
+sphinxsim preview path/to/config.json
+sphinxsim preview path/to/config.json --with-particles
+sphinxsim preview path/to/config.json --screenshot preview.png
 ```
 
-For responsive persistent preview in interactive shell mode, install
-`pyvistaqt` with a Qt binding backend:
+### Visual Elements
 
-```bash
-pip install pyvistaqt PySide6
-# alternatively: pip install pyvistaqt PyQt5
-```
-
-The compiled C++ extension (`_sphinxsys_core_2d` or `_sphinxsys_core_3d`) is
-required for preview geometry generation. The preview always attempts to build
-VTP meshes first and automatically falls back to cached shape bounds when VTP
-files are not produced.
-
-## What it shows
-
-| Element | Visual style | Colour |
-|---|---|---|
+| Element | Visual Style | Default Color |
+| --- | --- | --- |
 | Fluid body shapes | Solid surface | Blue |
 | Solid body shapes | Solid surface | Grey |
 | Continuum body shapes | Solid surface | Amber |
 | Other defined shapes | Wireframe | Green |
-| Inlet/Outlet oriented boxes | Wireframe | Red |
+| Inlet / outlet oriented boxes | Wireframe + directional arrow glyphs | Red |
 | Constraint region oriented boxes | Wireframe | Yellow |
-| System domain bounding box | Wireframe | White (10 % opacity) |
-| Generated particles (`--with-particles`) | Points | White (per-body colour) |
+| System domain bounding box | Wireframe | White (10% opacity) |
+| Generated / solver particles | Points (optional sphere splats) | Per-body color or active field colormap |
 
-Each shape and oriented box is labelled with an annotation that includes:
+Each shape and oriented box displays an annotation summarizing its material parameters, boundary condition type/speed/pressure, or constraints, and a gravity indicator appears in the lower-left corner when `gravity` is configured.
 
-- **Body shapes**: material type, density, sound speed, thermal boundary type (when applicable).
-- **Oriented boxes**: BC type (emitter, bi-directional), inflow speed or pressure, and particle-relaxation constraints targeting that oriented box.
-- **Gravity**: shown in the lower-left corner when a gravity vector is defined.
+In the Qt-backed shell Preview, desktop session, and Workbench:
 
-## CLI usage
+* Hovering an annotation enlarges it.
+* Clicking an annotation reveals and selects the matching entry in the docked property tree (expanding ancestors and clearing the filter if needed; in Workbench, switches to **JSON Editor → Properties** during draft preview).
+* Right-clicking a gravity, oriented-box, or observer annotation (or its 3D arrow, box, or observer points) opens a context menu summarizing its settings and providing **Edit in JSON editor** to jump to its configuration entry.
+* Clicking a rendered shape, oriented box, gravity arrow, or observer point also reveals and selects its corresponding JSON entry, expanding collapsed ancestors as needed.
+* Drag a label to reposition it within the projected bounds of its annotated object. Position is retained when the same preview is rebuilt. Labels associated with a body, shape, or region follow that item's toggle in the view's **Visibility** context menu. The JSON editor does not provide per-actor visibility controls.
 
-### Basic preview (direct command)
+## Composite surfaces and offset references
+
+The visibility list distinguishes reference surfaces, empty geometry and
+unavailable surfaces, including auxiliary shapes. Hover an unavailable item to
+read its native diagnostic; an enabled checkbox alone does not mean a surface
+could be drawn.
+
+`complex_shape` exports the final filled region in 2D and the final boundary
+mesh in 3D for ordered union/subtraction of disjoint or strictly contained
+components. Internal union faces are omitted; subtraction cavities have inward
+facing boundary triangles. The 2D path reuses the native polygon operations and
+hole-aware triangulator. The 3D path selects component mesh boundaries without
+volumetric sampling or a mandatory C++ VTK dependency.
+
+Partially intersecting, touching, coincident, open or inconsistently oriented
+3D component surfaces are not supported by this exporter. Relation checks have
+bounded work; unsupported or over-budget surfaces produce a diagnostic rather
+than a misleading mesh. Display failure does not change the solver geometry or
+cancel particle generation. This is not a general CAD validator or repair tool.
+
+`extrude_shape` means a surface offset, not directional CAD extrusion. Its
+preview shows the **original reference surface**, with the resolved offset
+thickness and direction. The original shape name remains stable. Positive
+thickness expands, negative thickness contracts, and `"boundary"` resolves to
+four particle spacings. Finite integer and floating-point thickness values are
+accepted; numeric strings, booleans and arbitrary strings are rejected.
+The configuration compiler also accepts explicit length quantities such as
+`{"value": 10, "unit": "cm"}` for thickness. `expanded_box` instead enlarges
+a box on each side and must not be substituted for a general normal offset.
+
+Actual offset geometry still comes from the existing level-set particle
+generation/relaxation algorithm. A composite depending on an offset also displays
+an explicitly labelled construction reference; for example,
+`extrude(STL) - STL` is not presented as a resolved wall mesh. Use particle preview
+to inspect the actual wall. This change does not accelerate level-set generation.
+
+The build writes `geometry-surfaces.json` beside the `Shape<Name>.vtp` files.
+Entries use `representation: "actual"`, `"reference"` or `"unsupported"`, with
+an optional diagnostic `message`, offset `original`/`thickness`, or `empty: true`
+for a resolved empty region. Coordinates and thickness use the existing physical
+length scaling. Copy this metadata together with the VTPs when consuming native
+geometry outside the preview; a VTP filename alone cannot certify a final offset
+surface. `actual` describes the input mesh representation, not a guarantee of
+physical accuracy or an exact analytic curved surface.
+
+Runtime geometry export preserves these optional fields. Reference surfaces are
+excluded from solid-penetration checks and reported as unavailable for that
+check. Legacy output without the metadata remains readable under its previous
+contract; it does not become newly certified by the absence of a reference flag.
+
+### Visibility
+
+In the persistent Qt preview, right-click an empty area of the view to open the
+**Visibility** context menu. It has an individual toggle for each body,
+auxiliary shape and oriented box. Hiding an item also hides its associated
+in-scene annotations. Construction-only inputs are initially hidden when a
+final body uses them; they remain available in the menu. Plain PyVista windows
+provide per-item checkboxes instead. Screenshot mode does not add these
+interactive controls. The legend names each fluid, solid, and continuum body
+in category order, preserving each category's configuration order; body colors
+still follow their existing visual categories. Particle-mode entries use the
+same body order for the bodies with generated particles. When particle
+snapshots are displayed, geometry surfaces start hidden but remain available in
+the menu to turn on individually. Right-click a body entry to toggle its
+particles and independently enable that body's geometry.
+
+Refreshing the same resolved configuration path in the persistent shell preserves
+camera and display choices by stable shape, region, and body name, including
+across edits to the JSON at that path. New items receive defaults; choices for
+items no longer present have no effect. Loading a different resolved path starts
+with default display choices, even if its filename or contents match. A spatial
+dimension change selects the appropriate default camera. Visibility does not
+edit the configuration, regenerate particles or affect computation. In particle
+mode, geometry and particle visibility are independent. Particle display choices
+remain in effect across refreshes and live actor replacements for the same path.
+
+### Reproducible hollow-container example
 
 ```bash
-sphinxsim preview path/to/config.json
+sphinxsim preview examples/surface_visualization/hollow-box.json
+sphinxsim preview examples/surface_visualization/hollow-box.json --screenshot hollow-box.png
 ```
 
-This opens an interactive PyVista window showing the geometry.  The original
-JSON file is passed directly to the C++ `SPHSimulation` — it is the single
-source of truth, no intermediate copy is written.
+The example subtracts an explicitly defined inner box from an outer box. Its
+hollow surface is independent of offset references. In the persistent window,
+hide `Liquid` to inspect the cavity and toggle `InspectionRegion` to verify that
+the region and its label disappear together. Use `--with-particles` separately to
+inspect particle distribution; it can take longer than geometry preview.
 
-### Preview with generated particles
+### Native geometry sources
+
+1. **VTP geometry (preferred)**: Passes the configuration to `SPHSimulation.buildGeometries()`, which writes `Shape<Name>.vtp` files under `.build-temp/preview_geometry/output/` for exact meshes (rotations, multipolygons, STL/OBJ meshes).
+2. **Bounds fallback**: Primitive shapes without a VTP can use the C++ bounds. Derived shapes require a native surface.
+
+| Shape Type | VTP Written by C++? |
+| --- | --- |
+| `bounding_box` | Yes |
+| `box` (with transform/rotation) | Yes |
+| `expanded_box` | Yes |
+| `multipolygon` (2D) | Yes |
+| `triangle_mesh` (3D) | Yes |
+| `complex_shape` | Yes for supported disjoint or strictly contained components |
+
+If geometry generation fails or a shape produces neither a VTP mesh nor bounds, `preview` exits with an explicit error instead of displaying a misleading partial scene.
+
+---
+
+## Live Watching & Interactive Shell Controls
+
+### Disk & VTP Watching (`--watch`)
 
 ```bash
-sphinxsim preview path/to/config.json --with-particles
+sphinxsim preview path/to/config.json --watch
+sphinxsim preview path/to/config.json --watch --watch-output-dir runs/run_01
 ```
 
-Also runs particle generation (`generateParticles()`) and overlays the latest
-generated particle cloud for each particle-generation body.  This is opt-in
-because particle generation can be expensive.
+* External edits to `config.json` (from your IDE, `sphinxsim ask`, `update`, or `agent promote`) automatically reload the property tree and refresh the 3D scene whenever the editor has no unsaved local changes.
+* If the editor has unsaved local edits, your draft is preserved and a status notice is shown.
+* When `--watch-output-dir` is given (or when running `run --output-dir` / `run --detach` inside `sphinxsim shell` while `--watch` is active), new solver VTP frames stream onto the canvas automatically.
 
-When particles are shown:
+### Shell Interactive Preview & Replay Lifecycle
 
-- Regular body shapes are hidden to keep the view clear.
-- Oriented boxes, constraints, observers, gravity, and all annotations remain visible.
-- One particle cloud is rendered per body, using the highest step VTP file
-  (`BodyName_<step>.vtp` or `BodyName_ite_<step>.vtp`).
-- A small label shows the body name and step number for each particle cloud.
-
-This is useful for verifying particle distribution and spacing before running
-the full simulation.
-
-### Off-screen rendering
-
-```bash
-sphinxsim preview path/to/config.json --off-screen
-```
-
-Renders to an off-screen buffer instead of opening a window.  Intended for
-automated testing or headless environments.
-
-### Screenshot output
-
-```bash
-sphinxsim preview path/to/config.json --screenshot preview.png
-# or equivalently:
-sphinxsim preview path/to/config.json -s preview.png
-```
-
-Saves a screenshot of the preview to the specified file instead of opening an
-interactive window.  This automatically enables off-screen rendering, so
-`--off-screen` is implied and does not need to be passed separately.
-
-Supported formats depend on your PyVista/VTK build, but typically include PNG,
-JPEG, and TIFF.
-
-```bash
-sphinxsim preview path/to/config.json -s preview.png
-📸 Screenshot saved to: preview.png
-```
-
-This is useful for:
-- Generating preview images for reports or documentation.
-- Batch-generating previews in CI pipelines.
-- Headless environments where no display is available.
-
-### Interactive shell
-
-`preview` is available as a first-class shell command:
-
-In shell mode, `preview` keeps a persistent window and returns control to the
-shell prompt. Running `preview` again updates the existing window and rebuilds
-geometry from the current config.
-
-Notes:
-- `preview --screenshot ...` is one-shot and does not use the persistent window.
-- Persistent interactive mode relies on `pyvistaqt` plus a Qt backend (for
-   example `PySide6` or `PyQt5`).
-- In the Qt-backed persistent window, the full-height dark configuration editor on the right
-  presents JSON fields as a searchable property tree: setting names on the
-  left and editable value boxes on the right. It uses type-appropriate controls
-  for booleans, numbers, and common enumerations. A change is saved only when
-  you press `Ctrl+S`; it validates and atomically saves the currently loaded
-  JSON file before rebuilding the preview. Running `preview` asks for
-  confirmation before discarding unapplied editor changes. Loading a different
-  configuration and running `preview` rebinds the editor to that file.
-  If the persistent Preview window is closed, running `preview` again creates a
-  fresh window and reattaches the editor.
-
-```
-sphinxsim> load config.json
-✅ Loaded config from config.json
-
-sphinxsim> preview
-🖼  Building configuration preview for: .../config.json
-   Building C++ geometry; bounds cache fallback will be used if VTP meshes are unavailable.
-✅ Preview used C++ geometry (VTP meshes).
-
-sphinxsim> preview --screenshot preview.png
-🖼  Building configuration preview for: .../config.json
-   Building C++ geometry; bounds cache fallback will be used if VTP meshes are unavailable.
-✅ Preview used C++ geometry (VTP meshes).
-📸 Screenshot saved to: preview.png
-
-sphinxsim> preview --with-particles
-🖼  Building configuration preview for: .../config.json
-   Building C++ geometry; bounds cache fallback will be used if VTP meshes are unavailable.
-   Particle generation overlay is enabled (--with-particles).
-✅ Preview used C++ geometry (VTP meshes).
-
-sphinxsim> continue-to-run --refresh-interval 10
-✅ Simulation built
-✅ Simulation initialized
-🚀 Running simulation...
-ℹ️ Preview refreshes every 10 seconds while simulation runs.
-✅ Simulation completed successfully!
-```
-
-`preview` requires a config to be loaded first (via `load` or `generate`).
-
-After `preview --with-particles`, the shell retains the generated-particle
-`SPHSimulation` instance and its temporary runtime config for one immediate
-`continue-to-run`. This continues the same instance through
-`buildSimulation()`, `initializeSimulation()`, and `run()`, without generating
-particles again. Any other shell command discards the retained instance and its
-temporary config; use `run` when a fresh simulation from the saved config is
-intended.
-
-`continue-to-run` accepts an optional wall-clock refresh interval:
+Inside `sphinxsim shell`, `preview` opens a persistent Qt window and returns control to the prompt:
 
 ```text
-sphinxsim> continue-to-run --refresh-interval 2.5
+sphinxsim> load case.json
+sphinxsim> preview --with-particles   # generates particles & replays _ite_ relaxation frames
+sphinxsim> initialize-simulation      # builds/initializes retained instance & shows t=0
+sphinxsim> continue-to-run            # runs solver & polls latest VTP per body every 75 ms
+sphinxsim> replay                     # replays simulation frames, including output from failed runs
+sphinxsim> plot                       # opens recorded .dat series beside the spatial view
 ```
 
-The default is `10` seconds and the value must be greater than zero. While the
-simulation runs, the persistent Qt preview checks the output folder at that
-interval and replaces each particle cloud when a newer complete body-state VTP
-snapshot is available. This uses `pyvistaqt` plus `PySide6` or `PyQt5`; without
-a Qt-backed persistent preview, the simulation still continues but the window
-cannot refresh its particles live.
+* `run --with-animation` runs `preview --with-particles`, `initialize-simulation`, and `continue-to-run` in one command. After a successful run, the shell adds a **Time Series** tab when `.dat` recordings are available but leaves the current view selected; users can switch to the new tab or run `plot` to open it immediately.
+* `replay --relaxation` replays `_ite_` particle-relaxation frames while preserving the retained simulation instance before `initialize-simulation`.
+* The replay toolbar appears during automatic relaxation playback and after an animated run. Its **Simulation / Particle relaxation** selector switches between available saved sequences, pauses playback, and displays the first step. Unavailable sequences are disabled; simulation replay requires a finished run. Use the play/pause, step, slider, and loop controls for either sequence. The shell replay commands select and play their respective sequences as before.
+* Both sequences use the shared output directory, which may contain older matching snapshots. The mode selector does not isolate snapshots from a particular run.
+* `continue-to-run` always renders each body's latest complete VTP file (skipping intermediate backlog frames and retrying incomplete writes on the next 75 ms tick).
+* `plot [--output-dir DIR]` opens completed observer and reduced-quantity `.dat` recordings in a **Time Series** tab that fills the main preview area. Switch to **3D Preview** to return to geometry and particles. The JSON editor dock is hidden while using these full-view tabs; restore it from **View → Simulation Properties**. The command defaults to the current shell run's output directory; if no preview window is open, it creates the Qt preview host. This command does not tail files while a simulation runs.
+* The shell preview window creates its tab host before displaying the VTK viewport. The 3D view stays mounted while time-series tabs are added, so switching views does not replace the active render window.
+* In **Time Series**, Matplotlib's navigation toolbar occupies the top toolbar position used by the camera controls; the camera-position and replay toolbars are hidden. Returning to **3D Preview** restores the previous camera/replay toolbar visibility.
+* The full tab-header strip, including unused space to the right of the tabs, uses the dark preview background.
+* `results --plot-time-series [FILE]` remains the headless-friendly PNG export path. Both interactive plots and exported PNGs use a high-contrast dark theme and the `visualization` extra (`matplotlib`).
+
+---
+
+## JSON Editor Menus
+
+Both the Qt-backed shell Preview (**Simulation Properties** dock) and [AI Workbench](workbench.md) provide a searchable **Setting / Value** property tree.
+Observer positions are editable as bracketed vectors, such as `[0.1, 0.2]`;
+the enclosing positions list can still contain multiple points.
+
+In the shell Preview dock, two action menus sit above the tree:
+
+* **Preview ▾**: **With geometry** displays the configuration geometry;
+  **With particles** generates and displays particles.
+* **Run Simulation ▾**: **Run** generates particles when there is no matching
+  retained simulation, initializes only if needed, then starts the simulation;
+  **Initialize only** builds and initializes the retained solver state. Use
+  **Run** again to start an initialized simulation.
+* **Render ▾**: **Render with Cycles…**, **Render fluid surface with Cycles…**, **Export Cycles scene bundle…** (capturing the live camera, hidden bodies, clip planes, active `Color by` field, palette, and rescale range).
+
+Replay is controlled separately from the Simulation menu. Once simulation
+snapshots are available, the replay toolbar appears paused; it does not start
+playing automatically. Use **Play / Pause**, the step buttons, the loop toggle,
+or the step slider to choose whether and how to replay.
+
+### Right-Click Context Menu
+
+Right-click any tree row for typed actions (unavailable items are dimmed):
+
+| Action | Behavior |
+| --- | --- |
+| **Copy value** | Copy a field or object as JSON. |
+| **Paste value** | Paste a compatible JSON value (or plain string for text fields); vector lengths are checked. |
+| **Add property** / **Remove property** | Add an optional schema field or remove a non-required property. |
+| **Add** / **Add as** | Append a list item (selecting variant type when polymorphic). |
+| **Duplicate** / **Remove** / **Move up** / **Move down** | Manage list entries. |
+
+### Tree Header Menu, Undo & Saving
+
+Click **Setting ▾** in the column header for **Expand**, **Collapse**, **Revert** (`Ctrl+Z`), and **Reload**.
+
+* **Shell Preview**: Press `Ctrl+S` to validate, save (preserving JSON layout, numeric spelling, and LF/CRLF endings), and rebuild the scene.
+* **Workbench**: Use **Validate**, **Preview draft** (visualizes valid unsaved edits), or **Save + Preview** (`Ctrl+S`).
+
+---
+
+## Particle Legend Context Menu
+
+In the Qt-backed shell Preview or Workbench canvas, right-click (without dragging) a body's legend entry:
+
+* **Show particles**: Toggle visibility of that body's particle cloud without altering simulation outputs. A shared color legend remains visible while any matching visible body uses that variable.
+* **Show body geometry**: In particle previews where the body surface is available, toggle its geometry independently of the particles.
+* **Representation → Points / Sphere splats**: Render shaded circular splats with radius `0.5 * body_particle_spacing`. For solid bodies, particle spacing accounts for `particle_generation.bodies[].solid_body.refinement_to_global`; if global spacing is unspecified, radius is estimated from bounds/count.
+* **Transparency → Opaque (0%) / 5% transparent**: Default is 5% transparent.
+* **Clipping → Enable particle clipping / Enable body geometry clipping / Configure clip plane...**: Configure one per-body clip plane (origin, normal via **+X** / **+Y** / **+Z**, keep-opposite toggle). Particle and geometry clipping are enabled independently. Particle clipping operates on particle centers; sphere splats remain whole. Geometry clipping cuts the body's surface mesh.
+* **Threshold view...**: Select a numeric scalar field and inclusive minimum/maximum values to show only particles in that range. The filter applies to this body only and composes with clipping. Select **Clear threshold** in the same menu to restore all particles.
+* **Color by**: Choose **Body color** or any numeric scalar/vector point-data array (vectors color by magnitude) present in the solver VTP frames.
+  * Right-click a visible color bar to pick **Color preset** (**Blue to red**, **Viridis**, **Grayscale**) or **Rescale** (**Current range** or **Prescribed range**).
+  * Bodies using the same field name and scalar/vector type share one color legend, titled only with the variable name (and vector magnitude where applicable), plus the same preset and range. **Current range** uses finite values pooled across those bodies.
+* **Vector arrows**: Overlay 3D directional arrow glyphs for any 2D/3D vector field (e.g. `Velocity`), scaled linearly with magnitude up to the scaling reference (or per-frame max) and bounded by a configurable multiple of the particle spacing (`3×` by default).
+  * Choose **Arrow color → By magnitude** (sharing the variable's legend when available) or **Solid color**, and adjust max length multiplier or particle stride via **Arrow settings...**.
+  * Arrows follow per-body particle clipping and remain visible even when **Show particles** is unchecked.
+
+Right-click a particle in the viewport (not the legend or color bar) to open a
+value list for the picked point. It includes the body, `OriginalID` when
+available, position, and numeric scalar or 2D/3D vector point-data values. This
+is a direct particle pick, not an interpolation; displayed values correspond
+to the currently visible particle data, including any active threshold or clip.
+
+### Particle Scaling Metadata
+
+Particle VTP files written by SPHinXsim store `Float64` field-data values named `ScalingReference_<variable>` (plus `ScalingReference_Position`). By default, scalar attributes use `[-reference, reference]` and vector magnitudes use `[0, reference]`, where the largest available reference for the same field and type is shared across bodies. Fields without a scaling reference default to `[0, 1]`. Particle values inside VTP files remain in physical units.
+
+## Recorded Time-Series Plots
+
+Observation and reduced-quantity recorders configured in the simulation JSON
+write `.dat` histories. Plot those saved results through the same results
+operation used by the CLI and agent:
+
+```bash
+sphinxsim results case.json --output-dir runs/run_01 --plot-time-series
+# Or select the PNG path explicitly
+sphinxsim results case.json --output-dir runs/run_01 \
+  --plot-time-series plots/dam_break_series.png
+```
+
+By default, the chart is written to `time_series.png` in the output directory.
+Each `.dat` file gets its own subplot, with time on the x-axis and one line per
+data column. This keeps unrelated quantities or units on separate axes. Only
+series already recorded by the JSON configuration are plotted; the chart
+feature does not define a second set of observables. The optional
+`results_summary` agent operation accepts the same workspace-relative output
+path as `plot_time_series` and returns the PNG for visual inspection. Plotting
+requires `matplotlib` from the `visualization` extra.
+
+---
+
+## High-Quality Ray-Traced Rendering with Blender Cycles
+
+Both `sphinxsim results` and `sphinxsim preview` (as well as `results_summary` and `results_render` MCP tools and the shell **Render ▾** menu) support Blender Cycles via an isolated binary **Scene Bundle** (`scene.json` + content-addressed `.bin` buffers). Because `bpy` is never imported into the SPHinXsim process, there are no Python or native library conflicts.
+
+### CLI Examples
+
+```bash
+# Ray-trace analytical particle spheres colored by Velocity magnitude
+sphinxsim results case.json --output-dir runs/run_01 \
+  --renderer cycles --screenshot velocity_cycles.png \
+  --color-by Velocity --samples 128 --resolution 1920x1080
+
+# Smooth refractive fluid surface via Geometry Nodes + transparent alpha + .blend output
+sphinxsim results case.json --output-dir runs/run_01 \
+  --renderer cycles --fluid-surface --transparent-bg \
+  --screenshot dam_break_water.png --save-blend dam_break.blend
+
+# Render all solver snapshots as an animation frame sequence (VTK or Cycles)
+sphinxsim results case.json --output-dir runs/run_01 \
+  --renderer vtk --frame all --screenshot renders/sequence
+
+# Fast interactive-quality animation using VTK/PyVista (requires ffmpeg)
+sphinxsim results config.json --output-dir run_01 --renderer vtk \
+  --video animation-vtk.mp4 --fps 30
+
+# High-quality ray-traced animation using Blender Cycles (requires Blender + ffmpeg)
+sphinxsim results config.json --output-dir run_01 --renderer cycles \
+  --video animation-cycles.mp4 --fps 30
+
+# Keep the PNG sequence as well as the encoded video
+sphinxsim results config.json --output-dir run_01 --renderer cycles \
+  --frame all --sequence-dir rendered_frames --video animation.mp4
+
+# Export a portable scene bundle on a headless cluster (no Blender required)
+sphinxsim results case.json --output-dir runs/run_01 \
+  --save-bundle ./cycles_bundle --color-by Pressure
+```
+
+For both renderers, solver snapshots are ordered by each body's VTP
+`TimeValue` and aligned by frame index. A body with fewer frames holds its last
+frame for the remainder of the sequence; relaxation snapshots are excluded.
+`--frame all --screenshot` writes a directory of PNGs (a `.png` suffix is
+removed from the directory name). Video-only rendering uses temporary PNGs,
+which are deleted after encoding; add `--sequence-dir` to retain them.
+
+Multi-frame Cycles animation renders have no process timeout. The 900-second
+timeout remains for single-frame Cycles renders so a stalled individual image
+does not wait indefinitely.
+
+### Cycles Visual Parity
+
+* **Camera**: Maps VTK `(camera_position, focal_point, view_up)` and vertical frustum (`sensor_fit="VERTICAL"`) 1-to-1 to Cycles (`ORTHO` for 2D, `PERSP` for 3D). While an interactive shell preview window is open, `preview --renderer cycles -s out.png` captures the live camera and clip/visibility state.
+* **Particles & Surfaces**: Uses native Cycles `PointCloud` analytical BVH spheres (`radius = 0.5 * particle_spacing`, with `Mesh to Points` fallback on Blender 3.6 LTS) and `Attribute → Map Range → ColorRamp → Principled BSDF` shaders. With `--fluid-surface`, `fluid_bodies` use procedural `Points to Volume → Volume to Mesh` refractive water shaders.
+* **Walls, Lighting & HUD**: Enclosing solid walls use translucent acrylic shaders so interior particles stay illuminated, paired with studio lighting, a ground shadow catcher, and a 2D Qt colorbar/timestamp HUD (`--no-overlay` to omit).
+
+---
 
 ## Python API
 
 ```python
 from pathlib import Path
+import json
 from sphinxsim.config.schemas import SimulationConfig
 from sphinxsim.visualization.preview import ConfigVisualizer
-import json
 
 config_path = Path("my_config.json")
 config = SimulationConfig(**json.loads(config_path.read_text()))
 
 viz = ConfigVisualizer(config, project_root=Path("."), config_path=config_path)
-viz.preview()                     # opens interactive window
-viz.preview(title="My setup")     # custom window title
-viz.preview(screenshot_path="preview.png")  # save screenshot, no window
+viz.preview(title="My setup")               # interactive window
+viz.preview(screenshot_path="preview.png")  # off-screen PNG
+
+print(viz.used_cpp_geometry, viz.used_cpp_bounds)
 ```
 
-### `ConfigVisualizer` parameters
-
-| Parameter | Type | Description |
-|---|---|---|
-| `config` | `SimulationConfig` | Validated Pydantic config object |
-| `project_root` | `Path` | Root of the SPHinXsim project (locates `.build-temp/`) |
-| `config_path` | `Path \| None` | Path to the original JSON file — passed directly to C++. Required for geometry rendering. |
-| `off_screen` | `bool` | Render off-screen when `True` (default `False`) |
-
-### `preview()` parameters
-
-| Parameter | Type | Default | Description |
-|---|---|---|---|
-| `title` | `str` | `"SPHinXsim - Configuration Preview"` | Window title |
-| `with_particles` | `bool` | `False` | Run particle generation and overlay latest particles per body. In shell persistent mode, enabling this always redraws the scene. |
-| `screenshot_path` | `str \| Path \| None` | `None` | When set, saves a screenshot to this path instead of opening a window. Implies off-screen rendering. |
-
-After rendering, the CLI reports which tier was used:
-- `✅ Preview used C++ geometry (VTP meshes).`
-- `ℹ️ Preview used C++ bounds fallback (no VTP meshes produced).`
-
-### Inspecting which tier was used
-
-```python
-viz.preview()
-print(viz.used_cpp_geometry)   # True if VTP meshes were rendered
-print(viz.used_cpp_bounds)     # True if live C++ bounds were used
-```
-
-## Two-tier rendering strategy
-
-### VTP geometry (preferred)
-
-The visualizer always:
-
-1. Passes your original JSON file directly to `SPHSimulation` (no copy written).
-2. Calls `SPHSimulation.buildGeometries()` from the C++ extension.
-3. The C++ builders write `Shape<Name>.vtp` files to `.build-temp/preview_geometry/output/`.
-4. PyVista reads and renders those polygon meshes.
-
-This gives **accurate geometry** — including rotations, boolean-composition results,
-and imported triangle meshes.
-
-### Bounds fallback
-
-When VTP files are not produced, the visualizer queries `getShapeBounds()` from
-the geometry builder and renders axis-aligned bounding boxes from the cached
-shape bounds.
-
-Both paths require the C++ extension.  If it is not installed, an `ImportError`
-is raised with an install hint.
-
-## Shape types and VTP availability
-
-Not all shape types produce VTP files in the C++ builders.  Here is the
-complete mapping:
-
-| Shape type | VTP written by C++? |
-|---|---|
-| `bounding_box` | ✅ Yes |
-| `box` (with transform/rotation) | ✅ Yes |
-| `expanded_box` | ✅ Yes |
-| `multipolygon` (2D) | ✅ Yes |
-| `triangle_mesh` (3D) | ✅ Yes |
-| `complex_shape` | ❌ No (boolean composition of named sub-shapes) |
-
-`complex_shape` geometries are skipped in the VTP pass; their constituent
-sub-shapes are rendered individually via Tier 2 bounds.
-
-## Annotations module
-
-The `sphinxsim.visualization.annotations` module provides standalone label
-generators that can be used outside of PyVista:
-
-```python
-from sphinxsim.visualization.annotations import body_label, oriented_box_label, gravity_label
-
-# Human-readable body summary
-label = body_label("WaterBody", config)
-# → "Fluid: WaterBody\nρ=1000.0\nc=10.0"
-
-# Oriented box with BC annotation
-ob = config.geometries.oriented_boxes[0]
-label = oriented_box_label(ob, config)
-# → "Inlet [in_outlet]\nBC → WaterBody: emitter v=1.5"
-
-# Gravity vector
-g = gravity_label(config)
-# → "g = (0.0, -9.81)"  or None if not set
-```
-
-## Future work
-
-The visualization module is intentionally minimal for this phase.  Planned extensions include:
-
-- **SDF / level-set geometry**: rendering signed-distance-function shapes once those are added to the geometry builder.
-- **Initial condition colouring**: colour-mapping particle regions by their initial temperature, velocity, or density.
-- **BC arrow glyphs**: directional arrows for inflow/outflow boundaries.
-- **Embedded notebook support**: inline rendering for Jupyter environments.
-
-## See also
-
-- [CLI Usage](cli-usage.md) for the full command reference
-- [Installation](installation.md) for build requirements including VTK/PyVista
+Standalone label helpers in `sphinxsim.visualization.annotations` (`body_label`, `oriented_box_label`, `gravity_label`) can also be used without PyVista.

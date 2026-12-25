@@ -29,11 +29,26 @@
 #ifndef BASE_SIMULATION_BUILDER_H
 #define BASE_SIMULATION_BUILDER_H
 
+#include "execution_policy.h"
+#include "external_force.h"
 #include "simulation_scaling.h"
-#include "sph_solver.h"
+#include "sphinxsys_containers.h"
+
+#include <functional>
+#include <memory>
+#include <string>
+#include <vector>
 
 namespace SPH
 {
+using namespace execution;
+
+class SPHSolver;
+template <class ExecutionPolicy>
+class ParticleMethodContainer;
+using MainMethods = ParticleMethodContainer<MainExecutionPolicy>;
+using HostMethods = ParticleMethodContainer<ParallelPolicy>;
+using SequenceMethods = ParticleMethodContainer<SequencedPolicy>;
 // Enum for hook points for fast O(1) access
 enum class SimulationHookPoint
 {
@@ -92,7 +107,6 @@ class SPHSimulation;
 class SPHSystem;
 class EntityManager;
 class BaseParticles;
-class MaterialBuilder;
 class RecordingBuilder;
 class ParticleDynamicsGroup;
 class SPHBody;
@@ -104,8 +118,12 @@ struct SPHBodyConfig
 {
     std::string name_;
     std::string adaptation_;
-    int is_moving_ = true;
+    Real h_spacing_ratio_ = 1.3;
+    Real refinement_to_global_ = 1.0;
+    bool is_solid_body_ = false;
+    bool is_moving_ = true;
     bool has_dynamics_ = true;
+    bool has_gravity_ = false;
     bool is_interactive_ = true;
 
     void setStatic();
@@ -138,9 +156,10 @@ struct RestartConfig
 
 struct GravityConfig
 {
-    Real gravity_ = 0.0;
+    Gravity gravity_;
     StdVec<std::string> enabled_solid_bodies_{};
 };
+
 class SimulationBuilder
 {
   public:
@@ -154,18 +173,13 @@ class SimulationBuilder
     static int parseLoglevel(const json &config);
 
   protected:
-    void buildFluidBodies(SPHSystem &sph_system, EntityManager &config_manager, const json &config);
-    void buildContinuumBodies(SPHSystem &sph_system, EntityManager &config_manager, const json &config);
-    void buildSolidBodies(SPHSystem &sph_system, EntityManager &config_manager, const json &config);
     void buildUpdateConfiguration(SPHSimulation &sim, MainMethods &main_methods, const json &config);
-
     void buildExternalForceIfPresent(SPHSimulation &sim, MainMethods &main_methods, const json &config);
     void buildStartupAccelerationIfPresent(SPHSimulation &sim, MainMethods &main_methods, const json &config);
     void buildInitialConditionIfPresent(SPHSimulation &sim, MainMethods &main_methods, const json &config);
     void buildRestartFromFileIfPresent(SPHSimulation &sim, MainMethods &main_methods, const json &config);
 
   private:
-    std::unique_ptr<MaterialBuilder> material_builder_ptr_;
     SolverCommonConfig parseSolverCommonConfig(const ScalingConfig &scaling_config, const json &config);
 
     void buildCellLinkedListDynamics(SPHSimulation &sim, MainMethods &main_methods, const json &config);

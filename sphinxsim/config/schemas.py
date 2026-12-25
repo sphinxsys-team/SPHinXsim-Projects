@@ -4,6 +4,7 @@ from __future__ import annotations
 
 from enum import Enum
 import math
+import re
 import warnings
 from typing import Any, List, Literal, Optional
 
@@ -12,6 +13,41 @@ from pydantic import BaseModel, ConfigDict, Field, field_validator, model_valida
 
 class PhysicalCorrectionWarning(UserWarning):
     """A physically unambiguous input correction applied during validation."""
+
+
+_ANGLE_PI_PATTERN = re.compile(
+    r"^(?P<sign>[+-]?)(?P<coefficient>(?:\d+(?:\.\d*)?|\.\d+)\s*\*?\s*)?"
+    r"(?:pi|π)(?:\s*/\s*(?P<divisor>\d+(?:\.\d*)?|\.\d+))?$",
+    re.IGNORECASE,
+)
+
+
+def parse_angle_expression(value: Any) -> Any:
+    if not isinstance(value, str):
+        return value
+
+    text = re.sub(r"\s+", "", value).lower().replace("π", "pi")
+    match = _ANGLE_PI_PATTERN.fullmatch(text)
+    if match:
+        coefficient = match.group("coefficient")
+        coefficient = coefficient.rstrip("*") if coefficient is not None else ""
+        factor = float(coefficient) if coefficient else 1.0
+        divisor_text = match.group("divisor")
+        divisor = float(divisor_text) if divisor_text is not None else 1.0
+        if divisor == 0.0:
+            raise ValueError("angle expression divisor must not be zero")
+        sign = -1.0 if match.group("sign") == "-" else 1.0
+        parsed = sign * factor * math.pi / divisor
+        if math.isfinite(parsed):
+            return parsed
+
+    try:
+        parsed = float(text)
+    except (TypeError, ValueError):
+        raise ValueError("angle must be a finite number or pi expression")
+    if not math.isfinite(parsed):
+        raise ValueError("angle must be finite")
+    return parsed
 
 
 class SimulationType(str, Enum):
@@ -57,6 +93,7 @@ class GeometricOperationType(str, Enum):
 
 
 class BodyShapeType(str, Enum):
+    DEFAULT = "default"
     BOX = "box"
     BOUNDING_BOX = "bounding_box"
     EXPANDED_BOX = "expanded_box"
@@ -88,6 +125,8 @@ class MaterialType(str, Enum):
     WEAKLY_COMPRESSIBLE_MULTI_SPECIES = "weakly_compressible_multi_species"
     WEAKLY_COMPRESSIBLE_MULTI_PHASE = "weakly_compressible_multi_phase"
     RIGID_BODY = "rigid_body"
+    SAINT_VENANT_KIRCHHOFF_SOLID = "saint_venant_kirchhoff_solid"
+    NEOHOOKEAN_SOLID = "neohookean_solid"
     J2_PLASTICITY = "j2_plasticity"
     PLASTIC_CONTINUUM = "plastic_continuum"
     GENERAL_CONTINUUM = "general_continuum"
@@ -98,11 +137,17 @@ class FluidBoundaryConditionType(str, Enum):
     EMITTER = "emitter"
     BI_DIRECTIONAL = "bi_directional"
     FREE_STREAM = "free_stream"
+    DISPOSER = "disposer"
+    WALL_BOUNDING = "wall_bounding"
 
 
 class BodyConstraintType(str, Enum):
     FIXED = "fixed"
     SIMBODY = "simbody"
+
+
+class ExtraConstraintType(str, Enum):
+    KINEMATIC_CONTROLLED = "kinematic_controlled"
 
 
 class CharacteristicDimensionConfig(BaseModel):
@@ -139,8 +184,14 @@ class GlobalResolutionConfig(BaseModel):
 
 class TransformConfig(BaseModel):
     translation: List[float] = Field(..., min_length=2, max_length=3)
-    rotation_angle: float
+    rotation_angle: float | str
     rotation_axis: Optional[List[float]] = Field(default=None, min_length=3, max_length=3)
+
+    @field_validator("rotation_angle", mode="before")
+    @classmethod
+    def _validate_rotation_angle(cls, value: Any) -> Any:
+        parse_angle_expression(value)
+        return value
 
     @model_validator(mode="after")
     def _validate_rotation_axis_requirements(self) -> "TransformConfig":
@@ -152,9 +203,45 @@ class TransformConfig(BaseModel):
 
 class PrimitiveConfig(BaseModel):
     name: str = Field(..., min_length=1)
-    type: Literal["box"]
-    half_size: List[float] = Field(..., min_length=2, max_length=3)
-    transform: TransformConfig
+    type: Literal["box", "bounding_box", "circle"]
+    half_size: Optional[List[float]] = Field(default=None, min_length=2, max_length=3)
+    transform: Optional[TransformConfig] = None
+    lower_bound: Optional[List[float]] = Field(default=None, min_length=2, max_length=3)
+    upper_bound: Optional[List[float]] = Field(default=None, min_length=2, max_length=3)
+    center: Optional[List[float]] = Field(default=None, min_length=2, max_length=2)
+    radius: Optional[float] = Field(default=None, gt=0)
+    resolution: Optional[int] = Field(default=None, gt=0)
+
+    @model_validator(mode="after")
+    def _validate_primitive(self) -> "PrimitiveConfig":
+        if self.type == "box":
+            if self.half_size is None or self.transform is None:
+                raise ValueError("box primitive requires half_size and transform")
+        elif self.type == "bounding_box":
+            if self.lower_bound is None or self.upper_bound is None:
+                raise ValueError("bounding_box primitive requires lower_bound and upper_bound")
+            if len(self.lower_bound) != len(self.upper_bound):
+                raise ValueError("bounding_box primitive dimensionality must match")
+        elif self.center is None or self.radius is None or self.resolution is None:
+            raise ValueError("circle primitive requires center, radius and resolution")
+        return self
+
+
+class BoundingBoxReferenceConfig(BaseModel):
+    primitive: Optional[str] = Field(default=None, min_length=1)
+    lower_bound: Optional[List[float]] = Field(default=None, min_length=2, max_length=3)
+    upper_bound: Optional[List[float]] = Field(default=None, min_length=2, max_length=3)
+
+    @model_validator(mode="after")
+    def _validate_bounding_box(self) -> "BoundingBoxReferenceConfig":
+        if self.primitive:
+            if self.lower_bound is not None or self.upper_bound is not None:
+                raise ValueError("bounding_box requires either primitive or inline bounds")
+        elif self.lower_bound is None or self.upper_bound is None:
+            raise ValueError("bounding_box requires primitive or lower_bound and upper_bound")
+        elif len(self.lower_bound) != len(self.upper_bound):
+            raise ValueError("bounding_box dimensionality must match")
+        return self
 
 
 class MultiPolygonEntryConfig(BaseModel):
@@ -169,8 +256,7 @@ class MultiPolygonEntryConfig(BaseModel):
     points: Optional[List[List[float]]] = None
     lower_bound: Optional[List[float]] = Field(default=None, min_length=2, max_length=3)
     upper_bound: Optional[List[float]] = Field(default=None, min_length=2, max_length=3)
-    inner_lower_bound: Optional[List[float]] = Field(default=None, min_length=2, max_length=3)
-    inner_upper_bound: Optional[List[float]] = Field(default=None, min_length=2, max_length=3)
+    inner_box: Optional[BoundingBoxReferenceConfig] = None
     thickness: Optional[float] = Field(default=None, gt=0)
     file_name: Optional[str] = None
 
@@ -180,20 +266,22 @@ class MultiPolygonEntryConfig(BaseModel):
             if not self.primitive and (self.half_size is None or self.transform is None):
                 raise ValueError("multipolygon box requires primitive or half_size and transform")
         elif self.type == MultiPolygonPrimitiveType.BOUNDING_BOX:
-            if self.lower_bound is None or self.upper_bound is None:
-                raise ValueError("multipolygon bounding_box requires lower_bound and upper_bound")
-            if len(self.lower_bound) != len(self.upper_bound):
+            if self.primitive:
+                if self.lower_bound is not None or self.upper_bound is not None:
+                    raise ValueError("multipolygon bounding_box requires either primitive or inline bounds")
+            elif self.lower_bound is None or self.upper_bound is None:
+                raise ValueError("multipolygon bounding_box requires primitive or lower_bound and upper_bound")
+            elif len(self.lower_bound) != len(self.upper_bound):
                 raise ValueError("multipolygon bounding_box dimensionality must match")
         elif self.type == MultiPolygonPrimitiveType.CONTAINER_BOX:
-            if self.inner_lower_bound is None or self.inner_upper_bound is None or self.thickness is None:
-                raise ValueError(
-                    "multipolygon container_box requires inner_lower_bound, inner_upper_bound and thickness"
-                )
-            if len(self.inner_lower_bound) != len(self.inner_upper_bound):
-                raise ValueError("multipolygon container_box dimensionality must match")
+            if self.inner_box is None or self.thickness is None:
+                raise ValueError("multipolygon container_box requires inner_box and thickness")
         elif self.type == MultiPolygonPrimitiveType.CIRCLE:
-            if self.center is None or self.radius is None or self.resolution is None:
-                raise ValueError("multipolygon circle requires center, radius and resolution")
+            if self.primitive:
+                if self.center is not None or self.radius is not None or self.resolution is not None:
+                    raise ValueError("multipolygon circle requires either primitive or inline circle fields")
+            elif self.center is None or self.radius is None or self.resolution is None:
+                raise ValueError("multipolygon circle requires primitive or center, radius and resolution")
         elif self.type == MultiPolygonPrimitiveType.TRIANGLE:
             if self.half_size is None or self.transform is None:
                 raise ValueError("multipolygon triangle requires half_size and transform")
@@ -220,9 +308,8 @@ class ShapeConfig(BaseModel):
     transform: Optional[TransformConfig] = None
 
     original: Optional[str] = None
-    expansion: Optional[float] = Field(default=None, gt=0)
-    thickness: Optional[float] = Field(default=None)
-    thickness: Optional[str] = Field(default=None, min_length=1)
+    expansion: Optional[float] = Field(default=None, gt=0, description="expanded_box only: enlarge a box by this length on each side; not a general surface-normal offset")
+    thickness: float | Literal["boundary"] | None = Field(default=None, description="extrude_shape only: signed surface-normal offset (positive outward, negative inward), or boundary for four particle spacings; preview displays the original reference surface")
 
     sub_shapes: Optional[List[str]] = None
     operations: Optional[List[GeometricOperationType]] = None
@@ -233,20 +320,53 @@ class ShapeConfig(BaseModel):
     half_height: Optional[float] = Field(default=None, gt=0)
 
     file_name: Optional[str] = None
-    translation: Optional[List[float]] = Field(default=None, min_length=3, max_length=3)
     scale: Optional[float] = Field(default=None, gt=0)
+
+    @field_validator("thickness", mode="before")
+    @classmethod
+    def _validate_thickness(cls, value):
+        if value is None or value == "boundary":
+            return value
+        if isinstance(value, bool) or not isinstance(value, (int, float)) or not math.isfinite(value):
+            raise ValueError("thickness must be a finite number or boundary")
+        return value
 
     @model_validator(mode="after")
     def _validate_type_fields(self) -> "ShapeConfig":
+        if self.type == BodyShapeType.DEFAULT:
+            geometry_fields = (
+                self.primitive,
+                self.lower_bound,
+                self.upper_bound,
+                self.half_size,
+                self.transform,
+                self.original,
+                self.expansion,
+                self.thickness,
+                self.sub_shapes,
+                self.operations,
+                self.polygons,
+                self.radius,
+                self.half_height,
+                self.file_name,
+                self.scale,
+            )
+            if any(value is not None and value != [] for value in geometry_fields):
+                raise ValueError("default shape must not define geometry fields")
+            return self
+
         if self.type == BodyShapeType.BOX:
             if not self.primitive and (self.half_size is None or self.transform is None):
                 raise ValueError("box shape requires primitive or half_size and transform")
             return self
 
         if self.type == BodyShapeType.BOUNDING_BOX:
-            if self.lower_bound is None or self.upper_bound is None:
+            if self.primitive is not None:
+                if self.lower_bound is not None or self.upper_bound is not None:
+                    raise ValueError("bounding_box shape requires either primitive or inline bounds")
+            elif self.lower_bound is None or self.upper_bound is None:
                 raise ValueError("bounding_box shape requires lower_bound and upper_bound")
-            if len(self.lower_bound) != len(self.upper_bound):
+            elif len(self.lower_bound) != len(self.upper_bound):
                 raise ValueError("bounding_box dimensionality must match")
             return self
 
@@ -295,7 +415,7 @@ class OrientedBoxConfig(BaseModel):
     center: Optional[List[float]] = Field(default=None, min_length=2, max_length=3)
     normal: Optional[List[float]] = Field(default=None, min_length=2, max_length=3)
     radius: Optional[float] = Field(default=None, gt=0)
-    surface_half_size: Optional[List[float]] = Field(default=None, length=2)
+    surface_half_size: Optional[List[float]] = Field(default=None, min_length=2, max_length=2)
 
     half_size: Optional[List[float]] = Field(default=None, min_length=2, max_length=3)
     transform: Optional[TransformConfig] = None
@@ -323,6 +443,7 @@ class GeometriesConfig(BaseModel):
         """Ensure shape definitions are unique and only reference earlier shapes."""
         defined_shape_names: set[str] = set()
         defined_primitive_names: set[str] = set()
+        primitive_types: dict[str, str] = {}
 
         for primitive in self.primitives:
             if primitive.name in defined_primitive_names:
@@ -330,6 +451,7 @@ class GeometriesConfig(BaseModel):
                     f"geometries.primitives contains duplicate primitive name '{primitive.name}'"
                 )
             defined_primitive_names.add(primitive.name)
+            primitive_types[primitive.name] = primitive.type
 
         for shape in self.shapes:
             if shape.name in defined_shape_names:
@@ -340,6 +462,10 @@ class GeometriesConfig(BaseModel):
             if shape.primitive is not None and shape.primitive not in defined_primitive_names:
                 raise ValueError(
                     f"shape '{shape.name}' references unknown primitive '{shape.primitive}'"
+                )
+            if shape.primitive is not None and primitive_types[shape.primitive] != shape.type.value:
+                raise ValueError(
+                    f"shape '{shape.name}' primitive '{shape.primitive}' must be a {shape.type.value} primitive"
                 )
 
             if shape.type == BodyShapeType.EXPANDED_BOX:
@@ -367,6 +493,26 @@ class GeometriesConfig(BaseModel):
                         raise ValueError(
                             f"multipolygon shape '{shape.name}' references unknown primitive '{polygon.primitive}'"
                         )
+                    if polygon.primitive is not None and primitive_types[polygon.primitive] != polygon.type.value:
+                        raise ValueError(
+                            f"multipolygon shape '{shape.name}' primitive '{polygon.primitive}' "
+                            f"must be a {polygon.type.value} primitive"
+                        )
+                    if (
+                        polygon.inner_box is not None
+                        and polygon.inner_box.primitive is not None
+                    ):
+                        inner_primitive = polygon.inner_box.primitive
+                        if inner_primitive not in defined_primitive_names:
+                            raise ValueError(
+                                f"multipolygon shape '{shape.name}' references unknown primitive "
+                                f"'{inner_primitive}'"
+                            )
+                        if primitive_types[inner_primitive] != "bounding_box":
+                            raise ValueError(
+                                f"multipolygon shape '{shape.name}' inner_box primitive "
+                                f"'{inner_primitive}' must be a bounding_box primitive"
+                            )
 
             defined_shape_names.add(shape.name)
 
@@ -384,6 +530,11 @@ class RelaxationBodyConfig(BaseModel):
 
     level_set: Optional[dict] = None
     dependent_bodies: List[str] = Field(default_factory=list)
+    randomization: float = Field(
+        default=0.25,
+        allow_inf_nan=False,
+        description="Initial random displacement factor relative to the body's minimum particle spacing.",
+    )
 
     @model_validator(mode="after")
     def _warn_unknown_fields(self) -> "RelaxationBodyConfig":
@@ -414,7 +565,7 @@ class ParticleGenerationBodyConfig(BaseModel):
         extra = getattr(self, "__pydantic_extra__", None)
         if extra:
             warnings.warn(
-                "particle_generation.settings.bodies contains unknown keys that are preserved: "
+                "particle_generation.bodies contains unknown keys that are preserved: "
                 + ", ".join(sorted(extra.keys())),
                 UserWarning,
                 stacklevel=2,
@@ -432,7 +583,7 @@ class RelaxationConstraintConfig(BaseModel):
     type: str = Field(..., min_length=1)
 
 
-class ParticleGenerationSettingsConfig(BaseModel):
+class ParticleGenerationConfig(BaseModel):
     model_config = ConfigDict(extra="allow")
 
     bodies: List[ParticleGenerationBodyConfig] = Field(..., min_length=1)
@@ -440,26 +591,15 @@ class ParticleGenerationSettingsConfig(BaseModel):
     relaxation_parameters: RelaxationParametersConfig = Field(default_factory=RelaxationParametersConfig)
 
     @model_validator(mode="after")
-    def _warn_unknown_fields(self) -> "ParticleGenerationSettingsConfig":
+    def _warn_unknown_fields(self) -> "ParticleGenerationConfig":
         extra = getattr(self, "__pydantic_extra__", None)
         if extra:
             warnings.warn(
-                "particle_generation.settings contains unknown keys that are preserved: "
+                "particle_generation contains unknown keys that are preserved: "
                 + ", ".join(sorted(extra.keys())),
                 UserWarning,
                 stacklevel=2,
             )
-        return self
-
-
-class ParticleGenerationConfig(BaseModel):
-    build_and_run: bool
-    settings: Optional[ParticleGenerationSettingsConfig] = None
-
-    @model_validator(mode="after")
-    def _validate_settings(self) -> "ParticleGenerationConfig":
-        if self.build_and_run and self.settings is None:
-            raise ValueError("particle_generation.settings is required when build_and_run is true")
         return self
 
 
@@ -509,6 +649,48 @@ class EnergyRecordingConfig(BaseModel):
     body: str = Field(..., min_length=1)
     quantity: Literal["TotalMechanicalEnergy"] = "TotalMechanicalEnergy"
     gravity: Optional[List[float]] = Field(default=None, min_length=2, max_length=3)
+
+
+class ReducedQuantityRecordingConfig(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    name: str = Field(..., min_length=1)
+    body: str = Field(..., min_length=1)
+    target: Literal["body", "particle_region", "cell_region"] = "body"
+    oriented_box: Optional[str] = Field(default=None, min_length=1)
+    quantity: Literal[
+        "TotalKineticEnergy",
+        "TotalMechanicalEnergy",
+        "AverageReal",
+        "AverageVecd",
+        "UpperFrontInAxisDirection",
+    ]
+    variable: Optional[str] = Field(default=None, min_length=1)
+    gravity: Optional[List[float]] = Field(default=None, min_length=2, max_length=3)
+    axis: Optional[int] = Field(default=None, ge=0)
+
+    @model_validator(mode="after")
+    def _quantity_arguments(self) -> "ReducedQuantityRecordingConfig":
+        requires_variable = self.quantity in {
+            "AverageReal",
+            "AverageVecd",
+        }
+        requires_region = self.target in {"particle_region", "cell_region"}
+        if requires_region and self.oriented_box is None:
+            raise ValueError(f"{self.target} reduced quantity target requires oriented_box")
+        if not requires_region and self.oriented_box is not None:
+            raise ValueError("oriented_box is only supported for particle_region or cell_region targets")
+        if self.quantity in {"TotalKineticEnergy", "TotalMechanicalEnergy"} and requires_region:
+            raise ValueError("energy reduced quantities currently require target='body'")
+        if requires_variable and self.variable is None:
+            raise ValueError(f"{self.quantity} reduced quantity requires variable")
+        if not requires_variable and self.variable is not None:
+            raise ValueError(f"{self.quantity} reduced quantity does not accept variable")
+        if self.gravity is not None and self.quantity != "TotalMechanicalEnergy":
+            raise ValueError("gravity is only supported for TotalMechanicalEnergy")
+        if self.axis is not None and self.quantity != "UpperFrontInAxisDirection":
+            raise ValueError("axis is only supported for UpperFrontInAxisDirection")
+        return self
 
 
 class ViscosityConfig(BaseModel):
@@ -625,9 +807,9 @@ class MaterialConfig(BaseModel):
     yield_stress: Optional[float] = Field(default=None, gt=0)
     hardening_modulus: Optional[float] = Field(default=None, gt=0)
     ductile_damage: Optional[DuctileDamageConfig] = None
-    friction_angle: Optional[float] = Field(default=None, ge=0)
+    friction_angle: Optional[float | str] = Field(default=None)
     cohesion: Optional[float] = Field(default=None, ge=0)
-    dilatancy_angle: Optional[float] = Field(default=None, ge=0)
+    dilatancy_angle: Optional[float | str] = Field(default=None)
     youngs_modulus_active: Optional[float] = Field(default=None, gt=0)
     youngs_modulus_1: Optional[float] = Field(default=None, gt=0)
     youngs_modulus_2: Optional[float] = Field(default=None, gt=0)
@@ -636,24 +818,8 @@ class MaterialConfig(BaseModel):
 
     @field_validator("friction_angle", "dilatancy_angle", mode="before")
     @classmethod
-    def _normalize_angle_to_radians(cls, value: object, info: object) -> object:
-        if value is None or isinstance(value, bool):
-            return value
-        try:
-            numeric = float(value)
-        except (TypeError, ValueError):
-            return value
-
-        if math.pi / 2 < numeric <= 90.0:
-            corrected = math.radians(numeric)
-            field_name = getattr(info, "field_name", "material_angle")
-            warnings.warn(
-                f"Corrected {field_name} from {numeric:g} degrees to "
-                f"{corrected:.12g} radians; SPHinXsim JSON stores material angles in radians.",
-                PhysicalCorrectionWarning,
-                stacklevel=2,
-            )
-            return corrected
+    def _validate_angle_expression(cls, value: object) -> object:
+        parse_angle_expression(value)
         return value
 
     @model_validator(mode="after")
@@ -720,20 +886,22 @@ class MaterialConfig(BaseModel):
                 )
             assert self.poisson_ratio is not None
             assert self.friction_angle is not None
+            friction_angle = float(parse_angle_expression(self.friction_angle))
             if not 0.0 <= self.poisson_ratio < 0.5:
                 raise ValueError("plastic_continuum requires 0 <= poisson_ratio < 0.5")
-            if not 0.0 <= self.friction_angle < math.pi / 2:
+            if not 0.0 <= friction_angle < math.pi / 2:
                 raise ValueError(
                     "plastic_continuum requires friction_angle in radians with "
                     "0 <= friction_angle < pi/2"
                 )
             if self.dilatancy_angle is not None:
-                if not 0.0 <= self.dilatancy_angle < math.pi / 2:
+                dilatancy_angle = float(parse_angle_expression(self.dilatancy_angle))
+                if not 0.0 <= dilatancy_angle < math.pi / 2:
                     raise ValueError(
                         "plastic_continuum requires dilatancy_angle in radians with "
                         "0 <= dilatancy_angle < pi/2"
                     )
-                if self.dilatancy_angle > self.friction_angle:
+                if dilatancy_angle > friction_angle:
                     raise ValueError(
                         "plastic_continuum requires dilatancy_angle <= friction_angle"
                     )
@@ -742,6 +910,15 @@ class MaterialConfig(BaseModel):
             if any(v is None for v in required):
                 raise ValueError(
                     "general_continuum requires density, sound_speed, youngs_modulus and poisson_ratio"
+                )
+        elif self.type in (
+            MaterialType.SAINT_VENANT_KIRCHHOFF_SOLID,
+            MaterialType.NEOHOOKEAN_SOLID,
+        ):
+            required = (self.density, self.youngs_modulus, self.poisson_ratio)
+            if any(v is None for v in required):
+                raise ValueError(
+                    f"{self.type.value} requires density, youngs_modulus and poisson_ratio"
                 )
         elif self.type == MaterialType.COMPOSITE_SOLID:
             required = (
@@ -765,6 +942,8 @@ class MaterialConfig(BaseModel):
 class FluidBodyConfig(BaseModel):
     name: str = Field(..., min_length=1)
     material: MaterialConfig
+    has_gravity: bool = Field(default=True, strict=True)
+    surface_type: Literal["free_surface", "confined", "open_boundary", "free_stream"] = "free_surface"
     particle_reserve_factor: Optional[float] = Field(default=None, gt=0)
 
     @model_validator(mode="after")
@@ -784,19 +963,31 @@ class FluidBodyConfig(BaseModel):
 class SolidBodyConfig(BaseModel):
     name: str = Field(..., min_length=1)
     material: MaterialConfig
+    has_gravity: bool = Field(default=False, strict=True)
     is_moving: bool = False
     adaptation_ratios: Optional[List[float]] = Field(default=None, min_length=2, max_length=2)
+    constraints: List[BodyConstraintConfig] = Field(default_factory=list)
 
     @model_validator(mode="after")
     def _material_type(self) -> "SolidBodyConfig":
-        if self.material.type not in (MaterialType.RIGID_BODY, MaterialType.COMPOSITE_SOLID):
-            raise ValueError("solid body material type must be rigid_body or composite_solid")
+        if self.material.type not in (
+            MaterialType.RIGID_BODY,
+            MaterialType.SAINT_VENANT_KIRCHHOFF_SOLID,
+            MaterialType.NEOHOOKEAN_SOLID,
+            MaterialType.COMPOSITE_SOLID,
+        ):
+            raise ValueError(
+                "solid body material type must be rigid_body, saint_venant_kirchhoff_solid, "
+                "neohookean_solid or composite_solid"
+            )
         return self
 
 
 class ContinuumBodyConfig(BaseModel):
     name: str = Field(..., min_length=1)
     material: MaterialConfig
+    has_gravity: bool = Field(default=True, strict=True)
+    constraints: List[BodyConstraintConfig] = Field(default_factory=list)
 
     @model_validator(mode="after")
     def _material_type(self) -> "ContinuumBodyConfig":
@@ -850,9 +1041,10 @@ class StartupAccelerationConfig(BaseModel):
 
 class FluidBoundaryConditionConfig(BaseModel):
     body_name: str = Field(..., min_length=1)
-    oriented_box: str = Field(..., min_length=1)
+    oriented_box: Optional[str] = Field(default=None, min_length=1)
     type: FluidBoundaryConditionType
     inflow_speed: Optional[float] = Field(default=None, gt=0)
+    temperature: Optional[float] = None
     pressure: Optional[float] = None
     velocity: Optional[ParabolicVelocityConfig] = None
     mass_fractions: Optional[List[float]] = None
@@ -866,6 +1058,8 @@ class FluidBoundaryConditionConfig(BaseModel):
 
     @model_validator(mode="after")
     def _type_specific_requirements(self) -> "FluidBoundaryConditionConfig":
+        if self.type != FluidBoundaryConditionType.WALL_BOUNDING and self.oriented_box is None:
+            raise ValueError(f"{self.type.value} boundary condition requires oriented_box")
         if self.type == FluidBoundaryConditionType.FREE_STREAM and (
             self.buffer_box is None
             or self.disposer_box is None
@@ -938,7 +1132,6 @@ class FluidDynamicsSolverConfig(BaseModel):
     acoustic_cfl: float = Field(default=0.6, gt=0)
     advection_cfl: float = Field(default=0.25, gt=0)
     max_velocity_factor: float = Field(default=1.0, gt=0)
-    surface_type: Literal["free_surface", "confined", "open_boundary", "free_stream"] = "free_surface"
     kernel_correction: Literal["linear", "none"] = "linear"
     particle_sort_frequency: Optional[int] = Field(default=None, gt=0)
 
@@ -954,7 +1147,6 @@ class ContinuumDynamicsSolverConfig(BaseModel):
     shear_stress_damping: Optional[float] = 0.0
     hourglass_factor: Optional[float] = 2.0
     plastic_riemann_dissipation_factor: Optional[float] = Field(default=None, gt=0)
-    surface_type: Literal["free_surface", "confined", "open_boundary"] = "free_surface"
 
 
 class SolverParametersConfig(BaseModel):
@@ -967,11 +1159,11 @@ class SolverParametersConfig(BaseModel):
 
 
 class BodyConstraintConfig(BaseModel):
-    body_name: str = Field(..., min_length=1)
+    model_config = ConfigDict(extra="forbid")
+
     type: BodyConstraintType
-
     region: Optional[str] = None
-
+    shape: Optional[str] = Field(default=None, min_length=1)
     mobilized_body: Optional[str] = None
     velocity: Optional[List[float]] = Field(default=None, min_length=2, max_length=3)
     angular_velocity: Optional[float] = None
@@ -979,13 +1171,43 @@ class BodyConstraintConfig(BaseModel):
     @model_validator(mode="after")
     def _validate_constraint_type(self) -> "BodyConstraintConfig":
         if self.type == BodyConstraintType.FIXED:
+            if self.shape is not None or self.mobilized_body is not None or self.velocity is not None or self.angular_velocity is not None:
+                raise ValueError("fixed constraint only supports region")
             return self
+        if self.region is not None:
+            raise ValueError("simbody constraint does not support region")
         if self.mobilized_body is None or self.angular_velocity is None:
             raise ValueError("simbody constraint requires mobilized_body and angular_velocity")
         if self.mobilized_body == "planar" and self.velocity is None:
             raise ValueError("planar simbody constraint requires velocity")
+        if self.mobilized_body == "pin" and self.velocity is not None:
+            raise ValueError("pin simbody constraint does not support velocity")
         if self.mobilized_body not in ("pin", "planar"):
             raise ValueError("simbody constraint mobilized_body must be pin or planar")
+        return self
+
+
+class ExtraConstraintConfig(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    body_name: str = Field(..., min_length=1)
+    type: ExtraConstraintType
+    velocity: Optional[List[float]] = Field(default=None, min_length=2, max_length=3)
+    lower_offset_bound: Optional[List[float]] = Field(default=None, min_length=2, max_length=3)
+    upper_offset_bound: Optional[List[float]] = Field(default=None, min_length=2, max_length=3)
+
+    @model_validator(mode="after")
+    def _validate_constraint_type(self) -> "ExtraConstraintConfig":
+        if (self.lower_offset_bound is None) != (self.upper_offset_bound is None):
+            raise ValueError(
+                "kinematic_controlled constraint requires both lower_offset_bound and upper_offset_bound when bounded"
+            )
+        if self.lower_offset_bound is not None and self.upper_offset_bound is not None:
+            if len(self.lower_offset_bound) != len(self.upper_offset_bound):
+                raise ValueError("kinematic_controlled offset bounds dimensionality must match")
+            for lo, hi in zip(self.lower_offset_bound, self.upper_offset_bound):
+                if hi < lo:
+                    raise ValueError("kinematic_controlled upper_offset_bound must be >= lower_offset_bound")
         return self
 
 
@@ -1007,10 +1229,11 @@ class SimulationConfig(BaseModel):
     startup_acceleration: Optional[StartupAccelerationConfig] = None
     observers: List[ObserverConfig] = Field(default_factory=list)
     fluid_boundary_conditions: List[FluidBoundaryConditionConfig] = Field(default_factory=list)
-    body_constraints: List[BodyConstraintConfig] = Field(default_factory=list)
+    extra_constraints: List[ExtraConstraintConfig] = Field(default_factory=list)
     initial_conditions: List[InitialConditionConfig] = Field(default_factory=list)
     extra_state_recording: List[ExtraStateRecordingConfig] = Field(default_factory=list)
     energy_recording: List[EnergyRecordingConfig] = Field(default_factory=list)
+    reduced_quantity_recording: List[ReducedQuantityRecordingConfig] = Field(default_factory=list)
 
     solver_parameters: SolverParametersConfig
     restart: Optional[RestartConfig] = None
@@ -1021,24 +1244,28 @@ class SimulationConfig(BaseModel):
             dim = len(self.geometries.system_domain.lower_bound)
             if self.startup_acceleration is not None and len(self.startup_acceleration.target_velocity) != dim:
                 raise ValueError("startup_acceleration target_velocity dimensionality must match geometries.system_domain")
-            return dim
 
         dims: set[int] = set()
+        if self.geometries.system_domain is not None:
+            dims.add(len(self.geometries.system_domain.lower_bound))
         if self.startup_acceleration is not None:
             dims.add(len(self.startup_acceleration.target_velocity))
         if self.gravity is not None:
             dims.add(len(self.gravity))
 
         for shape in self.geometries.shapes:
-            for vec in (shape.lower_bound, shape.upper_bound, shape.half_size, shape.translation):
+            for vec in (shape.lower_bound, shape.upper_bound, shape.half_size):
                 if vec is not None:
                     dims.add(len(vec))
             if shape.transform is not None:
                 dims.add(len(shape.transform.translation))
 
         for primitive in self.geometries.primitives:
-            dims.add(len(primitive.half_size))
-            dims.add(len(primitive.transform.translation))
+            for vec in (primitive.half_size, primitive.lower_bound, primitive.upper_bound, primitive.center):
+                if vec is not None:
+                    dims.add(len(vec))
+            if primitive.transform is not None:
+                dims.add(len(primitive.transform.translation))
 
         for oriented_box in self.geometries.oriented_boxes:
             for vec in (oriented_box.center, oriented_box.normal, oriented_box.half_size):
@@ -1051,9 +1278,19 @@ class SimulationConfig(BaseModel):
             for position in observer.positions:
                 dims.add(len(position))
 
-        for constraint in self.body_constraints:
-            if constraint.velocity is not None:
-                dims.add(len(constraint.velocity))
+        for body in (*self.continuum_bodies, *self.solid_bodies):
+            for constraint in body.constraints:
+                if constraint.velocity is not None:
+                    dims.add(len(constraint.velocity))
+
+        for constraint in self.extra_constraints:
+            for vec in (
+                constraint.velocity,
+                constraint.lower_offset_bound,
+                constraint.upper_offset_bound,
+            ):
+                if vec is not None:
+                    dims.add(len(vec))
 
         for solid_body in self.solid_bodies:
             if solid_body.material.active_strain is not None:
@@ -1100,14 +1337,11 @@ class SimulationConfig(BaseModel):
             if len(body_names) != len(set(body_names)):
                 raise ValueError(f"{section_name} must use unique body names")
 
-        if self.particle_generation.settings is not None:
-            particle_body_names = [
-                body.name for body in self.particle_generation.settings.bodies
-            ]
-            if len(particle_body_names) != len(set(particle_body_names)):
-                raise ValueError(
-                    "particle_generation.settings.bodies must use unique body names"
-                )
+        particle_body_names = [body.name for body in self.particle_generation.bodies]
+        if len(particle_body_names) != len(set(particle_body_names)):
+            raise ValueError(
+                "particle_generation.bodies must use unique body names"
+            )
 
         # Scaling: if characteristic_dimensions provided, Length must be among them
         if self.characteristic_dimensions is not None:
@@ -1119,8 +1353,6 @@ class SimulationConfig(BaseModel):
         if self.simulation_type == SimulationType.FLUID_DYNAMICS:
             if not self.fluid_bodies:
                 raise ValueError("fluid_dynamics simulation requires fluid_bodies")
-            if len(self.fluid_bodies) > 1:
-                raise ValueError("fluid_dynamics currently supports exactly one fluid body")
             if self.solver_parameters.fluid_dynamics is None:
                 raise ValueError("fluid_dynamics simulation requires solver_parameters.fluid_dynamics")
         elif self.simulation_type == SimulationType.CONTINUUM_DYNAMICS:
@@ -1156,59 +1388,58 @@ class SimulationConfig(BaseModel):
                         )
 
         # Particle generation body names must exist as shapes
-        if self.particle_generation.settings is not None:
-            for body in self.particle_generation.settings.bodies:
-                if body.name not in shape_names:
+        for body in self.particle_generation.bodies:
+            if body.name not in shape_names:
+                raise ValueError(
+                    f"particle_generation body '{body.name}' must match a shape name in geometries.shapes"
+                )
+            level_set = body.relaxation.level_set if body.relaxation is not None else None
+            if level_set and level_set.get("shape") is not None and level_set["shape"] not in shape_names:
+                raise ValueError(
+                    f"particle_generation body '{body.name}' relaxation level_set shape "
+                    f"'{level_set['shape']}' must match a shape name in geometries.shapes"
+                )
+            for blocker_name in body.blockers:
+                if blocker_name not in oriented_box_names:
                     raise ValueError(
-                        f"particle_generation body '{body.name}' must match a shape name in geometries.shapes"
+                        "particle_generation body blockers entries must reference existing "
+                        "geometries.oriented_boxes names"
                     )
-                level_set = body.relaxation.level_set if body.relaxation is not None else None
-                if level_set and level_set.get("shape") is not None and level_set["shape"] not in shape_names:
+            for insert_name in body.box_shape_inserts:
+                if insert_name not in shape_names:
                     raise ValueError(
-                        f"particle_generation body '{body.name}' relaxation level_set shape "
-                        f"'{level_set['shape']}' must match a shape name in geometries.shapes"
+                        "particle_generation body box_shape_inserts entries must reference existing "
+                        "geometries.shapes names"
                     )
-                for blocker_name in body.blockers:
-                    if blocker_name not in oriented_box_names:
-                        raise ValueError(
-                            "particle_generation body blockers entries must reference existing "
-                            "geometries.oriented_boxes names"
-                        )
-                for insert_name in body.box_shape_inserts:
-                    if insert_name not in shape_names:
-                        raise ValueError(
-                            "particle_generation body box_shape_inserts entries must reference existing "
-                            "geometries.shapes names"
-                        )
-                    if shape_types_by_name[insert_name] not in (
-                        BodyShapeType.BOX,
-                        BodyShapeType.BOUNDING_BOX,
-                        BodyShapeType.EXPANDED_BOX,
-                    ):
-                        raise ValueError(
-                            "particle_generation body box_shape_inserts entries must reference "
-                            "box-compatible shapes (box, bounding_box, expanded_box)"
-                        )
-                for insert_name in body.cylinder_shape_inserts:
-                    if insert_name not in shape_names:
-                        raise ValueError(
-                            "particle_generation body cylinder_shape_inserts entries must reference existing "
-                            "geometries.shapes names"
-                        )
-                    if shape_types_by_name[insert_name] != BodyShapeType.CYLINDER:
-                        raise ValueError(
-                            "particle_generation body cylinder_shape_inserts entries must reference "
-                            "cylinder shapes"
-                        )
-            for c in self.particle_generation.settings.relaxation_constraints:
-                if c.body_name not in shape_names:
+                if shape_types_by_name[insert_name] not in (
+                    BodyShapeType.BOX,
+                    BodyShapeType.BOUNDING_BOX,
+                    BodyShapeType.EXPANDED_BOX,
+                ):
                     raise ValueError(
-                        f"relaxation constraint body '{c.body_name}' must match a shape name in geometries.shapes"
+                        "particle_generation body box_shape_inserts entries must reference "
+                        "box-compatible shapes (box, bounding_box, expanded_box)"
                     )
-                if c.oriented_box not in oriented_box_names:
+            for insert_name in body.cylinder_shape_inserts:
+                if insert_name not in shape_names:
                     raise ValueError(
-                        f"relaxation constraint oriented_box '{c.oriented_box}' must exist in geometries.oriented_boxes"
+                        "particle_generation body cylinder_shape_inserts entries must reference existing "
+                        "geometries.shapes names"
                     )
+                if shape_types_by_name[insert_name] != BodyShapeType.CYLINDER:
+                    raise ValueError(
+                        "particle_generation body cylinder_shape_inserts entries must reference "
+                        "cylinder shapes"
+                    )
+        for c in self.particle_generation.relaxation_constraints:
+            if c.body_name not in shape_names:
+                raise ValueError(
+                    f"relaxation constraint body '{c.body_name}' must match a shape name in geometries.shapes"
+                )
+            if c.oriented_box not in oriented_box_names:
+                raise ValueError(
+                    f"relaxation constraint oriented_box '{c.oriented_box}' must exist in geometries.oriented_boxes"
+                )
 
         # Boundary condition references
         fluid_names = {body.name for body in self.fluid_bodies}
@@ -1223,7 +1454,7 @@ class SimulationConfig(BaseModel):
         for bc in self.fluid_boundary_conditions:
             if bc.body_name not in fluid_names:
                 raise ValueError("fluid_boundary_conditions body_name must reference an existing fluid body")
-            if bc.oriented_box not in oriented_box_names:
+            if bc.oriented_box is not None and bc.oriented_box not in oriented_box_names:
                 raise ValueError("fluid_boundary_conditions oriented_box must exist in geometries.oriented_boxes")
             if bc.velocity is not None:
                 if fluid_body_map[bc.body_name].material.type != MaterialType.WEAKLY_COMPRESSIBLE_FLUID:
@@ -1283,11 +1514,61 @@ class SimulationConfig(BaseModel):
 
         # Body-constraint references
         real_body_names = {body.name for body in self.continuum_bodies} | {body.name for body in self.solid_bodies}
-        for constraint in self.body_constraints:
+        solid_body_by_name = {body.name: body for body in self.solid_bodies}
+        recording_body_names = fluid_names | real_body_names
+        quantity_recordings = [*self.energy_recording, *self.reduced_quantity_recording]
+        recording_names = [recording.name for recording in quantity_recordings]
+        if len(recording_names) != len(set(recording_names)):
+            raise ValueError("energy_recording and reduced_quantity_recording names must be unique")
+        for recording in quantity_recordings:
+            if recording.body not in recording_body_names:
+                raise ValueError(
+                    f"recording body '{recording.body}' must reference an existing simulation body"
+                )
+            if (
+                isinstance(recording, ReducedQuantityRecordingConfig)
+                and recording.oriented_box is not None
+                and recording.oriented_box not in oriented_box_names
+            ):
+                raise ValueError(
+                    f"reduced quantity recording oriented_box '{recording.oriented_box}' "
+                    "must reference an existing oriented box"
+                )
+
+        shape_names = {shape.name for shape in self.geometries.shapes}
+        for body in (*self.continuum_bodies, *self.solid_bodies):
+            for constraint in body.constraints:
+                if constraint.region is not None and constraint.region not in oriented_box_names:
+                    raise ValueError(
+                        f"body '{body.name}' constraint region must reference an existing oriented box name"
+                    )
+                if constraint.shape is not None and constraint.shape not in shape_names:
+                    raise ValueError(
+                        f"body '{body.name}' constraint shape must reference an existing shape name"
+                    )
+                if constraint.type == BodyConstraintType.SIMBODY and body.name not in solid_body_by_name:
+                    raise ValueError("simbody constraints are only supported on solid bodies")
+                if (
+                    body.name in solid_body_by_name
+                    and solid_body_by_name[body.name].material.type == MaterialType.RIGID_BODY
+                    and not solid_body_by_name[body.name].is_moving
+                ):
+                    raise ValueError(
+                        f"constrained rigid solid body '{body.name}' requires is_moving=true"
+                    )
+
+        for constraint in self.extra_constraints:
             if constraint.body_name not in real_body_names:
-                raise ValueError("body_constraints body_name must reference an existing continuum/solid body")
-            if constraint.region is not None and constraint.region not in oriented_box_names:
-                raise ValueError("body_constraints region must reference an existing oriented box name")
+                raise ValueError(
+                    "extra_constraints body_name must reference an existing continuum/solid body"
+                )
+            if (
+                constraint.body_name in solid_body_by_name
+                and not solid_body_by_name[constraint.body_name].is_moving
+            ):
+                raise ValueError(
+                    f"kinematic_controlled solid body '{constraint.body_name}' requires is_moving=true"
+                )
 
         # Initial-condition references
         initial_condition_body_names = fluid_names | real_body_names
@@ -1305,6 +1586,17 @@ class SimulationConfig(BaseModel):
             dim = len(self.geometries.system_domain.lower_bound)
             if self.gravity is not None and len(self.gravity) != dim:
                 raise ValueError("gravity dimensionality must match geometries.system_domain")
+            for recording in quantity_recordings:
+                if recording.gravity is not None and len(recording.gravity) != dim:
+                    raise ValueError("recording gravity dimensionality must match geometries.system_domain")
+                if (
+                    isinstance(recording, ReducedQuantityRecordingConfig)
+                    and recording.axis is not None
+                    and recording.axis >= dim
+                ):
+                    raise ValueError(
+                        "reduced quantity recording axis must be within geometries.system_domain dimensionality"
+                    )
             for observer in self.observers:
                 for p in observer.positions:
                     if len(p) != dim:

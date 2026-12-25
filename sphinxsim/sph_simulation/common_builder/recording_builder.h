@@ -30,7 +30,6 @@
 #define RECORDING_BUILDER_H
 
 #include "base_simulation_builder.h"
-#include "sph_solver.h"
 
 namespace SPH
 {
@@ -54,12 +53,11 @@ class RecordingBuilder
 {
   public:
     static void buildObservationIfPresent(SPHSimulation &sim, MainMethods &main_methods, const json &config);
-    // Reduced-quantity recording (e.g. total mechanical energy) driven from a
-    // JSON "energy_recording" list, generic over body and quantity type.
-    static void buildEnergyRecordingIfPresent(SPHSimulation &sim, MainMethods &main_methods, const json &config);
-    static void createBodyStatesRecording(SPHSystem &sph_system, EntityManager &config_manager, MainMethods &main_methods);
+    static void buildReducedQuantityRecordingIfPresent(
+        SPHSimulation &sim, MainMethods &main_methods, const json &config);
+    static void createBodyStatesRecording(SPHSystem &sph_system, MainMethods &main_methods);
     static void finalizeBodyStatesRecording(SPHSystem &sph_system, EntityManager &config_manager, const json &config);
-    static MainBodyStatesRecording &getBodyStatesRecording(EntityManager &config_manager);
+    static MainBodyStatesRecording &getBodyStatesRecording(SPHSystem &sph_system);
 
   private:
     static std::string getObserverRelationName(const ObserverConfig &observer_config);

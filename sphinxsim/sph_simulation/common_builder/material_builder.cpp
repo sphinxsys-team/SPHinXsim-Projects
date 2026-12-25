@@ -1,7 +1,15 @@
 #include "material_builder.h"
 
+#include "base_body.hpp"
+#include "diffusion_reaction.h"
+#include "elastic_solid.h"
 #include "fluid_dynamics_builder.h"
-#include "sphinxsys.h"
+#include "general_continuum.h"
+#include "sphinxsys_entity.h"
+#include "viscosity.h"
+#include "weakly_compressible_fluid.h"
+
+#include <nlohmann/json.hpp>
 
 namespace SPH
 {
@@ -100,6 +108,28 @@ void MaterialBuilder::addMatterMaterial(
         return;
     }
 
+    if (type == "saint_venant_kirchhoff_solid")
+    {
+        Real density = scaling_config.jsonToReal(config.at("density"), "Density");
+        Real youngs_modulus = scaling_config.jsonToReal(config.at("youngs_modulus"), "Stress");
+        Real poisson_ratio = scaling_config.jsonToReal(config.at("poisson_ratio"), "Dimensionless");
+        auto &material = sph_body.defineMatterMaterial<SaintVenantKirchhoffSolid>(
+            density, youngs_modulus, poisson_ratio);
+        config_manager.addEntity(sph_body.Name() + "SaintVenantKirchhoffSolid", &material);
+        return;
+    }
+
+    if (type == "neohookean_solid")
+    {
+        Real density = scaling_config.jsonToReal(config.at("density"), "Density");
+        Real youngs_modulus = scaling_config.jsonToReal(config.at("youngs_modulus"), "Stress");
+        Real poisson_ratio = scaling_config.jsonToReal(config.at("poisson_ratio"), "Dimensionless");
+        auto &material = sph_body.defineMatterMaterial<NeoHookeanSolid>(
+            density, youngs_modulus, poisson_ratio);
+        config_manager.addEntity(sph_body.Name() + "NeoHookeanSolid", &material);
+        return;
+    }    
+
     if (type == "j2_plasticity")
     {
         Real density = scaling_config.jsonToReal(config.at("density"), "Density");
@@ -108,12 +138,12 @@ void MaterialBuilder::addMatterMaterial(
         Real poisson_ratio = scaling_config.jsonToReal(config.at("poisson_ratio"), "Dimensionless");
         Real yield_stress = scaling_config.jsonToReal(config.at("yield_stress"), "Stress");
         Real hardening_modulus = scaling_config.jsonToReal(config.at("hardening_modulus"), "Stress");
-        
+
         DuctileDamageParameters damage_parameters;
         if (config.contains("ductile_damage"))
         {
             const auto &damage_config = config.at("ductile_damage");
-            
+
             if (damage_config.contains("enabled"))
                 damage_parameters.enabled_ =
                     damage_config.at("enabled").get<bool>();
@@ -151,12 +181,12 @@ void MaterialBuilder::addMatterMaterial(
                                ? scaling_config.jsonToReal(config.at("sound_speed"), "Speed")
                                : sqrt(youngs_modulus /
                                       (density * Real(3) * (Real(1) - Real(2) * poisson_ratio)));
-        Real friction_angle = scaling_config.jsonToReal(config.at("friction_angle"), "Dimensionless");
+        Real friction_angle = scaling_config.jsonToAngel(config.at("friction_angle"));
         Real cohesion = config.contains("cohesion")
                             ? scaling_config.jsonToReal(config.at("cohesion"), "Stress")
                             : Real(0);
         Real dilatancy_angle = config.contains("dilatancy_angle")
-                                   ? scaling_config.jsonToReal(config.at("dilatancy_angle"), "Dimensionless")
+                                   ? scaling_config.jsonToAngel(config.at("dilatancy_angle"))
                                    : Real(0);
         auto &material = sph_body.defineMatterMaterial<PlasticContinuum>(
             density, sound_speed, youngs_modulus, poisson_ratio,
@@ -205,10 +235,11 @@ void MaterialBuilder::addViscosity(EntityManager &config_manager, SPHBody &sph_b
 {
     Real mu_ref = 0.0;
     auto &scaling_config = config_manager.getEntity<ScalingConfig>("ScalingConfig");
+    Real density = sph_body.getMatterMaterial().ReferenceDensity();
 
     if (config.contains("Reynolds_number"))
     {
-        mu_ref = 1.0 / scaling_config.jsonToReal(config.at("Reynolds_number"), "Dimensionless");
+        mu_ref = density / scaling_config.jsonToReal(config.at("Reynolds_number"), "Dimensionless");
     }
     else
     {

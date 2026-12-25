@@ -243,7 +243,7 @@ class TestExampleConfig:
             [0.588, 0.16, 0.588]
         )
         assert example["geometries"]["shapes"][0]["type"] == "cylinder"
-        assert "relaxation_parameters" not in example["particle_generation"]["settings"]
+        assert "relaxation_parameters" not in example["particle_generation"]
 
 
 class TestSTLGeometryOverrides:
@@ -267,7 +267,7 @@ class TestSTLGeometryOverrides:
 
     def test_nonplastic_stl_override_keeps_default_transform(self):
         base = example_config("elastic solid milling")
-        expected_domain = json.loads(json.dumps(base["geometries"]["system_domain"]))
+        assert "system_domain" not in base["geometries"]
 
         updated = apply_stl_geometry_overrides(
             base,
@@ -281,9 +281,13 @@ class TestSTLGeometryOverrides:
             if shape["name"] == body_name
         )
         assert shape["file_name"] == "milling.stl"
-        assert shape["translation"] == [0.0, 0.0, 0.0]
+        assert shape["transform"] == {
+            "translation": [0.0, 0.0, 0.0],
+            "rotation_angle": 0.0,
+            "rotation_axis": [0.0, 0.0, 1.0],
+        }
         assert shape["scale"] == pytest.approx(1.0)
-        assert updated["geometries"]["system_domain"] == expected_domain
+        assert "system_domain" not in updated["geometries"]
 
     def test_landslide_stl_files_replace_body_and_boundary_shapes(self):
         cfg = example_config("3d landslide case")
@@ -305,7 +309,7 @@ class TestSTLGeometryOverrides:
         assert "WallOuterBox" not in shapes
         particle_bodies = {
             body["name"]: body
-            for body in updated["particle_generation"]["settings"]["bodies"]
+            for body in updated["particle_generation"]["bodies"]
         }
         assert particle_bodies["GranularBody"]["relaxation"]["level_set"] == {}
         assert particle_bodies["WallBoundary"]["relaxation"]["level_set"] == {}
@@ -343,8 +347,10 @@ class TestSTLGeometryOverrides:
                             {
                                 "operation": "union",
                                 "type": "container_box",
-                                "inner_lower_bound": [0.0, 0.0],
-                                "inner_upper_bound": [1.0, 0.5],
+                                "inner_box": {
+                                    "lower_bound": [0.0, 0.0],
+                                    "upper_bound": [1.0, 0.5],
+                                },
                                 "thickness": 0.01,
                             }
                         ],
@@ -394,7 +400,52 @@ class TestSTLGeometryOverrides:
             if shape.get("type") == "multipolygon"
         )
         polygon = wall["polygons"][0]
-        assert polygon["inner_upper_bound"] == pytest.approx([0.4, 0.15])
+        assert polygon["inner_box"]["upper_bound"] == pytest.approx([0.4, 0.15])
+        assert polygon["thickness"] == pytest.approx(0.008)
+        assert updated["geometries"]["system_domain"]["lower_bound"] == pytest.approx(
+            [-0.008, -0.008]
+        )
+        assert updated["geometries"]["system_domain"]["upper_bound"] == pytest.approx(
+            [0.408, 0.158]
+        )
+
+    def test_explicit_inner_size_updates_container_box_primitive(self):
+        config = {
+            "geometries": {
+                "global_resolution": {"particle_spacing": 0.002},
+                "primitives": [
+                    {
+                        "name": "TankInner",
+                        "type": "bounding_box",
+                        "lower_bound": [0.0, 0.0],
+                        "upper_bound": [1.0, 0.5],
+                    }
+                ],
+                "shapes": [
+                    {
+                        "name": "TankWall",
+                        "type": "multipolygon",
+                        "polygons": [
+                            {
+                                "operation": "union",
+                                "type": "container_box",
+                                "inner_box": {"primitive": "TankInner"},
+                                "thickness": 0.01,
+                            }
+                        ],
+                    }
+                ],
+            }
+        }
+
+        updated = apply_explicit_instruction_overrides(
+            config,
+            "Create a tank with inner length 0.4 m and inner height 0.15 m.",
+        )
+
+        primitive = updated["geometries"]["primitives"][0]
+        polygon = updated["geometries"]["shapes"][0]["polygons"][0]
+        assert primitive["upper_bound"] == pytest.approx([0.4, 0.15])
         assert polygon["thickness"] == pytest.approx(0.008)
         assert updated["geometries"]["system_domain"]["lower_bound"] == pytest.approx(
             [-0.008, -0.008]
@@ -414,6 +465,48 @@ class TestSTLGeometryOverrides:
         assert granular["type"] == "cylinder"
         assert "file_name" not in granular
         assert "scale" not in granular
+
+    def test_sanitize_removes_geometry_fields_from_default_shape(self):
+        cfg = {
+            "geometries": {
+                "shapes": [
+                    {
+                        "name": "ShellBody",
+                        "type": "default",
+                        "file_name": "shell.stl",
+                        "translation": [0.0, 0.0, 0.0],
+                    }
+                ]
+            }
+        }
+
+        sanitized = sanitize_config_dict(cfg)
+
+        assert sanitized["geometries"]["shapes"] == [
+            {"name": "ShellBody", "type": "default"}
+        ]
+
+    @pytest.mark.parametrize("shape_type", ["box", "bounding_box"])
+    def test_sanitize_preserves_named_primitive_references(self, shape_type):
+        cfg = example_config("2d column collapse")
+        shape = cfg["geometries"]["shapes"][0]
+        primitive = {"name": "InitialBounds", "type": shape_type}
+        if shape_type == "bounding_box":
+            primitive.update(lower_bound=[0.0, 0.0], upper_bound=[0.2, 0.1])
+        else:
+            primitive.update(
+                half_size=[0.1, 0.05],
+                transform={"translation": [0.1, 0.05], "rotation_angle": 0.0},
+            )
+        cfg["geometries"]["primitives"] = [primitive]
+        cfg["geometries"]["shapes"][0] = {
+            "name": shape["name"], "type": shape_type, "primitive": "InitialBounds"
+        }
+
+        sanitized = sanitize_config_dict(cfg)
+
+        assert sanitized["geometries"]["shapes"][0]["primitive"] == "InitialBounds"
+        assert sanitized["geometries"]["primitives"] == cfg["geometries"]["primitives"]
 
     def test_stl_file_name_does_not_drive_material_intent(self):
         description = "Create a 3D case from ./input/Landslide.stl and ./input/Channel.stl."

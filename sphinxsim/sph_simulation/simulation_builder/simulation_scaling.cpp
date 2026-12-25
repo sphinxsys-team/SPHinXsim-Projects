@@ -1,5 +1,12 @@
 #include "simulation_scaling.h"
 
+#include <nlohmann/json.hpp>
+
+#include <algorithm>
+#include <cctype>
+#include <cmath>
+#include <regex>
+
 namespace SPH
 {
 //=================================================================================================//
@@ -212,7 +219,7 @@ bool ScalingConfig::isScalingEnabled() const
     return scaling_refs_.any();
 }
 //=================================================================================================//
-UnitMetrics ScalingConfig::getUnitMetrics(std::string unit_name, bool is_required) const
+std::optional<UnitMetrics> ScalingConfig::findUnitMetrics(const std::string &unit_name) const
 {
     if (unit_name == "Dimensionless" || unit_name == "NormalDirection")
         return UnitMetrics{0, 0, 0, 0, 0, 0, 0};
@@ -246,20 +253,33 @@ UnitMetrics ScalingConfig::getUnitMetrics(std::string unit_name, bool is_require
     if (unit_name == "Viscosity")
         return UnitMetrics{-1, 1, -1, 0, 0, 0, 0};
     if (unit_name == "Diffusivity")
-        return UnitMetrics{1, 0, -1, 0, 0, 0, 0};
+        return UnitMetrics{2, 0, -1, 0, 0, 0, 0};
     if (unit_name == "ThermalConductivity")
-        return UnitMetrics{-1, 1, -3, -1, 0, 0, 0};
+        return UnitMetrics{1, 1, -3, -1, 0, 0, 0};
     if (unit_name == "VolumetricHeatCapacity")
-        return UnitMetrics{0, 1, -2, -1, 0, 0, 0};
+        return UnitMetrics{-1, 1, -2, -1, 0, 0, 0};
     if (unit_name == "Energy")
         return UnitMetrics{2, 1, -2, 0, 0, 0, 0};
 
+    return std::nullopt;
+}
+//=================================================================================================//
+UnitMetrics ScalingConfig::getUnitMetrics(std::string unit_name, bool is_required) const
+{
+    auto metrics = findUnitMetrics(unit_name);
+    if (metrics)
+        return *metrics;
     if (is_required)
     {
         throw std::runtime_error(
             "ScalingConfig::getUnitMetrics: not supported: '" + unit_name + "' found!");
     }
     return UnitMetrics{0, 0, 0, 0, 0, 0, 0};
+}
+//=================================================================================================//
+bool ScalingConfig::hasScalingRef(const std::string &unit_name) const
+{
+    return findUnitMetrics(unit_name).has_value();
 }
 //=================================================================================================//
 CharacteristicDimension ScalingConfig::parseCharacteristicDimension(
@@ -395,10 +415,65 @@ Real ScalingConfig::jsonToReal(const json &j, const std::string &unit_name) cons
     return value / scaling_ref;
 }
 //=================================================================================================//
+Real ScalingConfig::jsonToAngel(const json &j) const
+{
+    if (j.is_number())
+        return j.get<Real>() / getScalingRef("Dimensionless");
+
+    if (!j.is_string())
+        throw std::runtime_error(
+            "ScalingConfig::jsonToAngel: expected a number or pi expression.");
+
+    std::string text = j.get<std::string>();
+    text.erase(std::remove_if(text.begin(), text.end(), [](unsigned char c)
+                               { return std::isspace(c) != 0; }),
+               text.end());
+
+    std::transform(text.begin(), text.end(), text.begin(), [](unsigned char c)
+                   { return static_cast<char>(std::tolower(c)); });
+    size_t pi_position = text.find("π");
+    if (pi_position != std::string::npos)
+        text.replace(pi_position, 2, "pi");
+
+    if (text.empty())
+        throw std::runtime_error(
+            "ScalingConfig::jsonToAngel: angle expression must not be empty.");
+
+    static const std::regex pi_expression(
+        R"(^([+-]?)(?:(\d+(?:\.\d*)?|\.\d+)\*?)?pi(?:/(\d+(?:\.\d*)?|\.\d+))?$)",
+        std::regex::icase);
+    std::smatch match;
+    if (std::regex_match(text, match, pi_expression))
+    {
+        const Real pi = std::acos(Real(-1));
+        Real sign = match[1].str() == "-" ? Real(-1) : Real(1);
+        Real coefficient = match[2].matched ? std::stod(match[2].str()) : Real(1);
+        Real divisor = match[3].matched ? std::stod(match[3].str()) : Real(1);
+        if (divisor == Real(0))
+            throw std::runtime_error(
+                "ScalingConfig::jsonToAngel: divisor must not be zero.");
+        return sign * coefficient * pi / divisor / getScalingRef("Dimensionless");
+    }
+
+    try
+    {
+        size_t consumed = 0;
+        Real value = std::stod(text, &consumed);
+        if (consumed != text.size() || !std::isfinite(value))
+            throw std::runtime_error("invalid numeric angle");
+        return value / getScalingRef("Dimensionless");
+    }
+    catch (const std::exception &)
+    {
+        throw std::runtime_error(
+            "ScalingConfig::jsonToAngel: expected a finite number or pi expression.");
+    }
+}
+//=================================================================================================//
 #ifdef SPHINXSYS_2D
 Transform ScalingConfig::jsonToTransform(const nlohmann::json &config) const
 {
-    Rotation rotation(jsonToReal(config.at("rotation_angle"), "Dimensionless"));
+    Rotation rotation(jsonToAngel(config.at("rotation_angle")));
     Vec2d translation = jsonToVecd(config.at("translation"), "Length");
     return Transform(rotation, translation);
 }
@@ -406,7 +481,7 @@ Transform ScalingConfig::jsonToTransform(const nlohmann::json &config) const
 #else
 Transform ScalingConfig::jsonToTransform(const nlohmann::json &config) const
 {
-    Rotation rotation(jsonToReal(config.at("rotation_angle"), "Dimensionless"),
+    Rotation rotation(jsonToAngel(config.at("rotation_angle")),
                       jsonToVecd(config.at("rotation_axis"), "Dimensionless"));
     Vec3d translation = jsonToVecd(config.at("translation"), "Length");
     return Transform(rotation, translation);

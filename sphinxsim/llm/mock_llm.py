@@ -15,6 +15,11 @@ from typing import Any, Dict, List
 
 from sphinxsim.config.schemas import SimulationConfig
 from sphinxsim.config.update_patch import UpdatePatch
+from sphinxsim.llm.chat_attachments import (
+    UnsupportedAttachmentError,
+    all_attachments,
+    unsupported_provider_message,
+)
 
 
 class PhysicsType(str, Enum):
@@ -51,14 +56,11 @@ _FLUID_TEMPLATE: Dict[str, Any] = {
         ],
     },
     "particle_generation": {
-        "build_and_run": True,
-        "settings": {
-            "bodies": [
-                {"name": "WaterBody"},
-                {"name": "WallBoundary", "solid_body": {}},
-            ],
-            "relaxation_parameters": {"total_iterations": 1},
-        },
+        "bodies": [
+            {"name": "WaterBody"},
+            {"name": "WallBoundary", "solid_body": {}},
+        ],
+        "relaxation_parameters": {"total_iterations": 1},
     },
     "fluid_bodies": [
         {
@@ -91,7 +93,6 @@ _FLUID_TEMPLATE: Dict[str, Any] = {
         "fluid_dynamics": {
             "acoustic_cfl": 0.6,
             "advection_cfl": 0.25,
-            "surface_type": "free_surface",
             "particle_sort_frequency": 100,
         },
     },
@@ -118,14 +119,11 @@ _SOLID_TEMPLATE: Dict[str, Any] = {
         ],
     },
     "particle_generation": {
-        "build_and_run": True,
-        "settings": {
-            "bodies": [
-                {"name": "ProcessingPiece"},
-                {"name": "WallBoundary", "solid_body": {}},
-            ],
-            "relaxation_parameters": {"total_iterations": 1},
-        },
+        "bodies": [
+            {"name": "ProcessingPiece"},
+            {"name": "WallBoundary", "solid_body": {}},
+        ],
+        "relaxation_parameters": {"total_iterations": 1},
     },
     "continuum_bodies": [
         {
@@ -188,14 +186,11 @@ _FSI_TEMPLATE: Dict[str, Any] = {
         ],
     },
     "particle_generation": {
-        "build_and_run": True,
-        "settings": {
-            "bodies": [
-                {"name": "WaterBody"},
-                {"name": "WallBoundary", "solid_body": {}},
-            ],
-            "relaxation_parameters": {"total_iterations": 1},
-        },
+        "bodies": [
+            {"name": "WaterBody"},
+            {"name": "WallBoundary", "solid_body": {}},
+        ],
+        "relaxation_parameters": {"total_iterations": 1},
     },
     "fluid_bodies": [
         {
@@ -228,7 +223,6 @@ _FSI_TEMPLATE: Dict[str, Any] = {
         "fluid_dynamics": {
             "acoustic_cfl": 0.6,
             "advection_cfl": 0.25,
-            "surface_type": "free_surface",
             "particle_sort_frequency": 100,
         },
     },
@@ -488,12 +482,12 @@ def _fixture_template_for_physics(
     root = Path(__file__).resolve().parents[2]
     is_3d = bool(re.search(r"\b3[\s-]*d(?:imensional)?\b", description, re.IGNORECASE))
     fixture_rel = {
-        PhysicsType.FLUID: Path("tests/test_simulation/test_2d_simulation/data/dambreak.json"),
-        PhysicsType.SOLID: Path("tests/test_simulation/test_2d_simulation/data/milling.json"),
+        PhysicsType.FLUID: Path("tests/test_simulation/test_2d_simulation/cases/dambreak/config.json"),
+        PhysicsType.SOLID: Path("tests/test_simulation/test_2d_simulation/cases/milling/config.json"),
         PhysicsType.PLASTIC_CONTINUUM: Path(
-            "tests/test_simulation/test_3d_simulation/data/repose_angle.json"
+            "tests/test_simulation/test_3d_simulation/cases/repose_angle/config.json"
             if is_3d
-            else "tests/test_simulation/test_2d_simulation/data/column_collapse.json"
+            else "tests/test_simulation/test_2d_simulation/cases/column_collapse/config.json"
         ),
     }.get(physics)
 
@@ -564,6 +558,21 @@ class MockLLM:
         template = suppress_implicit_plastic_observers(template, description)
 
         return SimulationConfig(**template)
+
+    def chat(self, messages: list[dict[str, Any]]) -> str:
+        """Return a deterministic general-chat response for UI testing."""
+        if all_attachments(messages):
+            raise UnsupportedAttachmentError(
+                unsupported_provider_message("mock", "deterministic-text-only")
+            )
+        user_messages = [
+            str(item.get("content", "")).strip()
+            for item in messages
+            if item.get("role") == "user" and str(item.get("content", "")).strip()
+        ]
+        if not user_messages:
+            raise ValueError("chat messages must contain a user message")
+        return f"Mock response: {user_messages[-1]}"
 
     def update(self, existing: SimulationConfig, description: str) -> SimulationConfig:
         """Apply a natural-language update to an existing config."""

@@ -1,8 +1,14 @@
 #include "base_simulation_builder.hpp"
 
-#include "material_builder.h"
+#include "base_body.hpp"
+#include "complex_geometry.h"
+#include "external_force.h"
+#include "force_prior_ck.hpp"
+#include "io_base_ck.hpp"
+#include "predefined_bodies.h"
 #include "recording_builder.h"
 #include "sph_simulation.h"
+#include "sph_system.hpp"
 
 namespace SPH
 {
@@ -27,63 +33,15 @@ VariableConfig parseVariableConfig(const json &config)
     throw std::runtime_error("parseVariableConfig not supported variable type.");
 }
 //=================================================================================================//
-SimulationBuilder::SimulationBuilder() : material_builder_ptr_(std::make_unique<MaterialBuilder>()) {}
+SimulationBuilder::SimulationBuilder() {}
 //=================================================================================================//
-SimulationBuilder ::~SimulationBuilder() = default;
+SimulationBuilder::~SimulationBuilder() = default;
 //=================================================================================================//
 void SimulationBuilder::initializeAllBodyConfigs(EntityManager &config_manager)
 {
     config_manager.emplaceEntity<SPHBodiesConfig>("FluidBodiesConfig");
     config_manager.emplaceEntity<SPHBodiesConfig>("ContinuumBodiesConfig");
     config_manager.emplaceEntity<SPHBodiesConfig>("SolidBodiesConfig");
-}
-//=================================================================================================//
-void SimulationBuilder::buildFluidBodies(
-    SPHSystem &sph_system, EntityManager &config_manager, const json &config)
-{
-    auto &scaling_config = config_manager.getEntity<ScalingConfig>("ScalingConfig");
-    auto &fluid_bodies_config = config_manager.getEntity<SPHBodiesConfig>("FluidBodiesConfig");
-
-    for (const auto &fb : config)
-    {
-        const std::string name = fb.at("name").get<std::string>();
-        SPHBodyConfig &body_config = *config_manager.emplaceEntity<SPHBodyConfig>(name);
-        fluid_bodies_config.push_back(&body_config);
-        body_config.name_ = name;
-
-        Shape &fluid_shape = config_manager.getEntity<Shape>(name);
-        auto &fluid_body = sph_system.addBody<FluidBody>(fluid_shape, name);
-        material_builder_ptr_->addMaterial(config_manager, fluid_body, fb.at("material"));
-        if (fb.contains("particle_reserve_factor"))
-        {
-            ParticleBuffer<ReserveSizeFactor> inlet_buffer(
-                scaling_config.jsonToReal(fb.at("particle_reserve_factor"), "Dimensionless"));
-            fluid_body.generateParticlesWithReserve<BaseParticles, Reload>(inlet_buffer, name);
-        }
-        else
-        {
-            fluid_body.generateParticles<BaseParticles, Reload>(name);
-        }
-    }
-}
-//=================================================================================================//
-void SimulationBuilder::buildContinuumBodies(
-    SPHSystem &sph_system, EntityManager &config_manager, const json &config)
-{
-    auto &continuum_bodies_config = config_manager.getEntity<SPHBodiesConfig>("ContinuumBodiesConfig");
-
-    for (const auto &cb : config)
-    {
-        const std::string name = cb.at("name").get<std::string>();
-        SPHBodyConfig &body_config = *config_manager.emplaceEntity<SPHBodyConfig>(name);
-        continuum_bodies_config.push_back(&body_config);
-        body_config.name_ = name;
-
-        Shape &shape = config_manager.getEntity<Shape>(name);
-        auto &continuum_body = sph_system.addBody<RealBody>(shape, name);
-        material_builder_ptr_->addMaterial(config_manager, continuum_body, cb.at("material"));
-        continuum_body.generateParticles<BaseParticles, Reload>(name);
-    }
 }
 //=================================================================================================//
 void SPHBodyConfig::setStatic()
@@ -104,43 +62,6 @@ void SPHBodyConfig::setHasDynamics()
 {
     has_dynamics_ = true;
     is_interactive_ = true;
-}
-//=================================================================================================//
-void SimulationBuilder::buildSolidBodies(
-    SPHSystem &sph_system, EntityManager &config_manager, const json &config)
-{
-    auto &solid_bodies_config = config_manager.getEntity<SPHBodiesConfig>("SolidBodiesConfig");
-
-    for (const auto &sb : config)
-    {
-        const std::string name = sb.at("name").get<std::string>();
-        auto &body_config = *config_manager.emplaceEntity<SPHBodyConfig>(name);
-        solid_bodies_config.push_back(&body_config);
-        body_config.name_ = name;
-        body_config.setStatic();
-
-        if (sb.contains("is_moving"))
-            body_config.is_moving_ = sb.at("is_moving").get<bool>();
-        if (sb.contains("has_dynamics"))
-            body_config.has_dynamics_ = sb.at("has_dynamics").get<bool>();
-        if (sb.contains("is_interactive_"))
-            body_config.is_interactive_ = sb.at("is_interactive").get<bool>();
-
-        Shape &solid_shape = config_manager.getEntity<Shape>(name);
-        auto &solid_body = sph_system.addBody<SolidBody>(solid_shape, name);
-        if (sb.contains("adaptation_ratios"))
-        {
-            auto ratios = sb.at("adaptation_ratios");
-            solid_body.defineAdaptationRatios(ratios[0].get<Real>(), ratios[1].get<Real>());
-        }
-        material_builder_ptr_->addMaterial(config_manager, solid_body, sb.at("material"));
-        if (!config_manager.hasEntity<Solid>(name + "RigidBody"))
-            body_config.setDeformable();
-
-        BaseParticles &reload_particles = solid_body.generateParticles<BaseParticles, Reload>(name);
-        reload_particles.reloadExtraVariable<Vecd>("NormalDirection");
-        reload_particles.reloadExtraVariable<Real>("SignedDistance");
-    }
 }
 //=================================================================================================//
 void SimulationBuilder::parseSolverParameters(EntityManager &config_manager, const json &config)
@@ -238,39 +159,46 @@ void SimulationBuilder::buildExternalForceIfPresent(
     if (!config.contains("gravity"))
         return;
 
-    const json &config_gravity = config.at("gravity");
     auto &sph_system = sim.getSPHSystem();
     auto &config_manager = sim.getConfigManager();
+    auto &gravity_config = *config_manager.emplaceEntity<GravityConfig>("GravityConfig");
     auto &gravity_force = main_methods.addParticleDynamicsGroup();
 
+    const json &config_gravity = config.at("gravity");
     auto &scaling_config = config_manager.getEntity<ScalingConfig>("ScalingConfig");
-    Vecd gravity_vector = scaling_config.jsonToVecd(config_gravity, "Acceleration");
+    gravity_config.gravity_ = Gravity(scaling_config.jsonToVecd(config_gravity, "Acceleration"));
 
-    auto &fluid_bodies_config = config_manager.getEntity<SPHBodiesConfig>("FluidBodiesConfig");
-    for (const auto &fb : fluid_bodies_config)
+    const auto &fluid_bodies_config = config_manager.getEntity<SPHBodiesConfig>("FluidBodiesConfig");
+    for (const auto *fb : fluid_bodies_config)
     {
+        if (!fb->has_gravity_)
+            continue;
+
         auto &fluid_body = sph_system.getBodyByName<FluidBody>(fb->name_);
         gravity_force.add(&main_methods.template addStateDynamics<GravityForceCK<Gravity>>(
-            fluid_body, Gravity(gravity_vector)));
+            fluid_body, gravity_config.gravity_));
     }
 
-    auto &continuum_bodies_config = config_manager.getEntity<SPHBodiesConfig>("ContinuumBodiesConfig");
-    for (const auto &cb : continuum_bodies_config)
+    const auto &continuum_bodies_config = config_manager.getEntity<SPHBodiesConfig>("ContinuumBodiesConfig");
+    for (const auto *cb : continuum_bodies_config)
     {
+        if (!cb->has_gravity_)
+            continue;
+
         auto &continuum_body = sph_system.getBodyByName<RealBody>(cb->name_);
         gravity_force.add(&main_methods.template addStateDynamics<GravityForceCK<Gravity>>(
-            continuum_body, Gravity(gravity_vector)));
+            continuum_body, gravity_config.gravity_));
     }
 
-    if (config_gravity.contains("enabled_solid_bodies"))
+    const auto &solid_bodies_config = config_manager.getEntity<SPHBodiesConfig>("SolidBodiesConfig");
+    for (const auto *sb : solid_bodies_config)
     {
-        for (const auto &sb : config_gravity.at("enabled_solid_bodies"))
-        {
-            std::string name = sb.at("body_name").get<std::string>();
-            auto &solid_body = sph_system.getBodyByName<SolidBody>(name);
-            gravity_force.add(&main_methods.template addStateDynamics<GravityForceCK<Gravity>>(
-                solid_body, Gravity(gravity_vector)));
-        }
+        if (!sb->has_gravity_)
+            continue;
+
+        auto &solid_body = sph_system.getBodyByName<SolidBody>(sb->name_);
+        gravity_force.add(&main_methods.template addStateDynamics<GravityForceCK<Gravity>>(
+            solid_body, gravity_config.gravity_));
     }
 
     if (gravity_force.hasDynamics())

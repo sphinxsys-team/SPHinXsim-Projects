@@ -16,7 +16,7 @@
 
 namespace SPH
 {
-class ActiveStrainConfig;
+struct ActiveStrainConfig;
 class TravelingWaveActiveStrain : public LocalDynamics
 {
   public:

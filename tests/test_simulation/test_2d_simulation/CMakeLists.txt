@@ -7,22 +7,31 @@ PROJECT("${CURRENT_FOLDER}")
 
 SET(LIBRARY_OUTPUT_PATH ${PROJECT_BINARY_DIR}/lib)
 SET(EXECUTABLE_OUTPUT_PATH "${PROJECT_BINARY_DIR}/bin/")
-SET(BUILD_INPUT_PATH "${EXECUTABLE_OUTPUT_PATH}/input")
+SET(BUILD_CASES_PATH "${EXECUTABLE_OUTPUT_PATH}")
 SET(BUILD_RELOAD_PATH "${EXECUTABLE_OUTPUT_PATH}/reload")
 
-# Remove stale inputs from previous configurations before copying current test data.
-file(REMOVE_RECURSE ${BUILD_INPUT_PATH})
-file(MAKE_DIRECTORY ${BUILD_INPUT_PATH})
-file(COPY ${CMAKE_CURRENT_SOURCE_DIR}/data/ DESTINATION ${BUILD_INPUT_PATH})
+# Remove stale case folders from previous configurations before copying current test data.
+foreach(CASE_CONFIG ${CMAKE_CURRENT_SOURCE_DIR}/cases/*/config.json)
+    get_filename_component(CASE_DIR ${CASE_CONFIG} DIRECTORY)
+    get_filename_component(CASE_NAME ${CASE_DIR} NAME)
+    file(REMOVE_RECURSE ${BUILD_CASES_PATH}/${CASE_NAME})
+endforeach()
+file(COPY ${CMAKE_CURRENT_SOURCE_DIR}/cases/ DESTINATION ${BUILD_CASES_PATH})
 
 if(SPHINXSIM_BUILD_PROJECT)
     if(EXISTS "${CMAKE_SOURCE_DIR}/project/simulation/2d_cases")    
-        file(COPY ${CMAKE_SOURCE_DIR}/project/simulation/2d_cases/ DESTINATION ${BUILD_INPUT_PATH})
+        foreach(CASE_CONFIG ${CMAKE_SOURCE_DIR}/project/simulation/2d_cases/*/config.json)
+            get_filename_component(CASE_DIR ${CASE_CONFIG} DIRECTORY)
+            get_filename_component(CASE_NAME ${CASE_DIR} NAME)
+            file(REMOVE_RECURSE ${BUILD_CASES_PATH}/${CASE_NAME})
+        endforeach()
+        file(COPY ${CMAKE_SOURCE_DIR}/project/simulation/2d_cases/ DESTINATION ${BUILD_CASES_PATH})
     endif()
 endif()
 
+add_executable(${PROJECT_NAME})
 aux_source_directory(. DIR_SRCS)
-add_executable(${PROJECT_NAME} ${EXECUTABLE_OUTPUT_PATH} ${DIR_SRCS})
+target_sources(${PROJECT_NAME} PRIVATE ${DIR_SRCS})
 target_link_libraries(${PROJECT_NAME} PRIVATE sph_simulation_2d GTest::gtest)
 set_target_properties(${PROJECT_NAME} PROPERTIES VS_DEBUGGER_WORKING_DIRECTORY "${EXECUTABLE_OUTPUT_PATH}")
 

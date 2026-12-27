@@ -1,5 +1,7 @@
 # Build and temporary files
 .build-temp/
+sphinxsys.log
+sphinxsys.*.log
 
 # Python build artefacts
 __pycache__/
@@ -1087,3 +1089,8 @@ input/
 
 # CodeQL
 _codeql_detected_source_root
+
+# Native local jobs, default CAD output and desktop connection credential.
+/.sphinxsim/
+/cad-output/
+/.native-desktop.json

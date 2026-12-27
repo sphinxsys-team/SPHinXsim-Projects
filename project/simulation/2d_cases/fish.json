@@ -177,10 +177,10 @@
     }
   ],
   "solver_parameters": {
-    "end_time": 1.7,
+    "end_time": 5,
     "output_interval": 0.01,
     "screen_interval": 100,
-    "observation_interval": 100,
+    "observation_interval": 10,
     "fluid_dynamics": {
       "acoustic_cfl": 0.6,
       "advection_cfl": 0.25,
@@ -190,7 +190,7 @@
   },
 
   "restart": {
-    "save_interval": 500,
+    "save_interval": 2500,
     "restore_step": 0,
     "summary_enabled": true
   }

@@ -15,6 +15,7 @@ from typing import Any, Callable
 
 from sphinxsim.config.schemas import SimulationConfig
 from sphinxsim.json_editor import JsonEditorMixin
+from sphinxsim.json_editor.editor import apply_workspace_window_theme
 from sphinxsim.llm.common import dump_simulation_config_json
 
 
@@ -37,7 +38,7 @@ _LIVE_REFRESH_INTERVAL_MS = 75
 
 def _shell_preview_window_class() -> type:
     from pyvistaqt.window import MainWindow
-    from qtpy import QtGui
+    from sphinxsim.ui.theme import install_integrated_title_bar
     from sphinxsim.visualization.time_series import create_preview_tabs
 
     class ShellPreviewWindow(MainWindow):
@@ -45,16 +46,13 @@ def _shell_preview_window_class() -> type:
             super().__init__(*args, **kwargs)
             self._sphinxsim_preview_tabs = create_preview_tabs(self)
             super().setCentralWidget(self._sphinxsim_preview_tabs)
-            icon_path = PROJECT_ROOT / "assets" / "images" / "logo-32x32.ico"
-            icon = QtGui.QIcon(str(icon_path))
-            if icon.isNull():
+            icon = install_integrated_title_bar(self)
+            if icon is None or icon.isNull():
                 warnings.warn(
-                    f"Could not load SPHinXsys window icon from {icon_path}",
+                    f"Could not load SPHinXsys window icon from {PROJECT_ROOT / 'assets' / 'images'}",
                     RuntimeWarning,
                     stacklevel=2,
                 )
-            else:
-                self.setWindowIcon(icon)
 
         def setCentralWidget(self, widget: Any) -> None:
             self._sphinxsim_preview_tabs.addTab(widget, "3D Preview")
@@ -111,6 +109,9 @@ class _ShellPreviewRuntime(JsonEditorMixin):
     def __init__(self, *, config_type=None, write_config=None) -> None:
         self.config_type = config_type or SimulationConfig
         self.write_config = write_config or _write_validated_config
+        self._trial_store_factory = None
+        self._trial_store: Any | None = None
+        self._trial_id: str | None = None
         self.plotter: Any | None = None
         self.last_signature: str | None = None
         self._using_background_plotter = False
@@ -141,6 +142,7 @@ class _ShellPreviewRuntime(JsonEditorMixin):
         self._live_refresh_timer: Any | None = None
         self._live_output_dir: Path | None = None
         self._live_particle_body_names: set[str] = set()
+        self._live_proxy_body_names: set[str] = set()
         self._live_particle_colours: dict[str, Any] = {}
         self._live_particle_versions: dict[str, Any] = {}
         self._live_result_catalog: Any | None = None
@@ -157,6 +159,7 @@ class _ShellPreviewRuntime(JsonEditorMixin):
         self._time_series_plot_toolbar: Any | None = None
         self._animation_output_dir: Path | None = None
         self._animation_particle_body_names: set[str] = set()
+        self._animation_proxy_body_names: set[str] = set()
         self._animation_particle_colours: dict[str, Any] = {}
         self._animation_config: SimulationConfig | None = None
         self._animation_config_path: Path | None = None
@@ -169,6 +172,7 @@ class _ShellPreviewRuntime(JsonEditorMixin):
         self._watch_with_particles = False
         self._watch_particle_versions: dict[str, Any] = {}
         self._watch_particle_colours: dict[str, Any] = {}
+        self._watch_proxy_body_names: set[str] = set()
         self._watch_result_catalog: Any | None = None
         self._agent_observer: Any | None = None
         self._watching_guard = False
@@ -178,9 +182,25 @@ class _ShellPreviewRuntime(JsonEditorMixin):
         self._last_config: SimulationConfig | None = None
         self._last_config_path: Path | None = None
         self._preview_refresh_cancelled = False
+        self._project_dir: Path | None = None
+        self._on_config_opened: Callable[[Path], None] | None = None
+        self._workspace_menu_actions: dict[str, Any] = {}
+        self._shell_investigation_action_callback: Callable[[str], None] | None = None
+        self._workspace_status_parts = {
+            "configuration": "No configuration loaded",
+            "simulation": "Simulation: idle",
+            "investigation": "No investigation selected",
+            "geometry": "",
+        }
+        self._workspace_simulation_state = "Simulation: idle"
+        self._workspace_status_timer: Any | None = None
+        self._last_workspace_status_message: str | None = None
+        self._shell_exit_requested = False
 
     def _reset_preview_state(self) -> None:
         """Forget all state associated with a closed preview window."""
+        if self._workspace_status_timer is not None:
+            self._workspace_status_timer.stop()
         self._remove_hover_observer()
         self.stop_file_watch()
         self._stop_live_refresh()
@@ -216,11 +236,22 @@ class _ShellPreviewRuntime(JsonEditorMixin):
         self._last_config = None
         self._last_config_path = None
         self._preview_refresh_cancelled = False
+        self._workspace_menu_actions = {}
+        self._workspace_status_timer = None
+        self._last_workspace_status_message = None
+        self._workspace_status_parts = {
+            "configuration": "No configuration loaded",
+            "simulation": "Simulation: idle",
+            "investigation": "No investigation selected",
+            "geometry": "",
+        }
+        self._workspace_simulation_state = "Simulation: idle"
         self._annotation_ui_state.clear()
         self._annotation_ui_state_path = None
 
     def _on_preview_window_closed(self, *_args: Any) -> None:
         """Handle a user closing the Qt window outside the shell command loop."""
+        self._shell_exit_requested = True
         self._reset_preview_state()
 
     def _watch_preview_window_close(self) -> None:
@@ -317,17 +348,7 @@ class _ShellPreviewRuntime(JsonEditorMixin):
                 raise AnalysisError(
                     "Interactive time-series plots require pyvistaqt; install sphinxsim[visualization]."
                 ) from exc
-            self.plotter = BackgroundPlotter(
-                title="SPHinXsim - Simulation Workspace",
-                show=True,
-                shape=(1, 1),
-                border=False,
-                window_size=(1400, 800),
-                app_window_class=_shell_preview_window_class(),
-                update_app_icon=False,
-            )
-            self._using_background_plotter = True
-            self._watch_preview_window_close()
+            self._create_workspace_plotter(BackgroundPlotter)
 
         if not self._using_background_plotter:
             raise AnalysisError(
@@ -355,6 +376,87 @@ class _ShellPreviewRuntime(JsonEditorMixin):
             self._time_series_tabs.setCurrentIndex(current_tab_index)
         self._attach_time_series_tabs(self._time_series_tabs)
 
+    def show_time_series_comparison(
+        self, series_files: Any, *, overlay_by_variable: bool = False
+    ) -> None:
+        """Display multiple saved runs' series in the persistent full-size tab."""
+        try:
+            from qtpy import QtWidgets
+        except ImportError as exc:
+            from sphinxsim.results import AnalysisError
+            raise AnalysisError(
+                "Interactive time-series plots require the visualization extra and Qt."
+            ) from exc
+
+        if self.plotter is None:
+            try:
+                from pyvistaqt import BackgroundPlotter
+            except ImportError as exc:
+                from sphinxsim.results import AnalysisError
+                raise AnalysisError(
+                    "Interactive time-series plots require pyvistaqt; install sphinxsim[visualization]."
+                ) from exc
+            self._create_workspace_plotter(BackgroundPlotter)
+        if not self._using_background_plotter:
+            from sphinxsim.results import AnalysisError
+            raise AnalysisError(
+                "Interactive time-series plots require the Qt-backed persistent preview."
+            )
+
+        app_window = getattr(self.plotter, "app_window", None)
+        if not isinstance(app_window, QtWidgets.QMainWindow):
+            from sphinxsim.results import AnalysisError
+            raise AnalysisError("The persistent preview window cannot host a time-series tab.")
+
+        from sphinxsim.visualization.time_series import show_time_series_tab
+
+        self._time_series_tabs = show_time_series_tab(
+            app_window,
+            series_files,
+            self._time_series_tabs,
+            toolbar_before=getattr(self.plotter, "default_camera_tool_bar", None),
+            tab_title="Time Series Comparison",
+            overlay_by_variable=overlay_by_variable,
+        )
+        self._attach_time_series_tabs(self._time_series_tabs)
+
+    def replay_saved_run(self, config_path: str | Path, output_dir: str | Path) -> int:
+        """Load and play snapshots from one completed, isolated investigation run."""
+        from sphinxsim.visualization.preview import _body_colour, proxy_observer_names
+
+        config_path = Path(config_path).resolve(strict=True)
+        output_dir = Path(output_dir).resolve(strict=True)
+        config = SimulationConfig.model_validate_json(config_path.read_text(encoding="utf-8"))
+        body_names = {
+            body.name
+            for body in (
+                *config.fluid_bodies,
+                *config.solid_bodies,
+                *config.continuum_bodies,
+            )
+        }
+        proxy_names = proxy_observer_names(config)
+        names = body_names | proxy_names
+        if not names:
+            raise ValueError("The selected configuration defines no particle bodies.")
+        if not any(output_dir.glob("*.vtp")):
+            raise ValueError("The selected run has no saved VTP frames to animate.")
+
+        self._stop_live_refresh()
+        self._animation_output_dir = output_dir
+        self._animation_particle_body_names = names
+        self._animation_proxy_body_names = set(proxy_names)
+        self._animation_particle_colours = {
+            name: _body_colour(name, config) for name in names
+        }
+        self._animation_config = config
+        self._animation_config_path = config_path
+        self._animation_run_completed = True
+        self._animation_run_succeeded = True
+        self._last_config = config
+        self._last_config_path = config_path
+        return self.replay_animation()
+
     def _remove_time_series_tab(self) -> None:
         tabs = self._time_series_tabs
         if tabs is None:
@@ -364,7 +466,7 @@ class _ShellPreviewRuntime(JsonEditorMixin):
             (
                 index
                 for index in range(tabs.count())
-                if tabs.tabText(index) == "Time Series"
+                if tabs.tabText(index) in ("Time Series", "Time Series Comparison")
             ),
             -1,
         )
@@ -420,6 +522,7 @@ class _ShellPreviewRuntime(JsonEditorMixin):
         self._watch_output_dir = None
         self._watch_particle_versions = {}
         self._watch_particle_colours = {}
+        self._watch_proxy_body_names = set()
         self._watch_result_catalog = None
 
     @staticmethod
@@ -432,11 +535,14 @@ class _ShellPreviewRuntime(JsonEditorMixin):
             return None
 
     def _update_watch_colours(self, config: SimulationConfig) -> None:
-        from sphinxsim.visualization.preview import _body_colour
+        from sphinxsim.visualization.preview import _body_colour, proxy_observer_names
 
         bodies = config.fluid_bodies + config.continuum_bodies + config.solid_bodies
+        proxy_names = proxy_observer_names(config)
+        self._watch_proxy_body_names = set(proxy_names)
         self._watch_particle_colours = {
-            body.name: _body_colour(body.name, config) for body in bodies
+            name: _body_colour(name, config)
+            for name in [body.name for body in bodies] + sorted(proxy_names)
         }
 
     def check_watched_files(self) -> bool:
@@ -514,6 +620,11 @@ class _ShellPreviewRuntime(JsonEditorMixin):
 
                     self._particle_time_display = ParticleTimeDisplay(self.plotter)
                 before = dict(self._watch_particle_versions)
+                refresh_kwargs = (
+                    {"proxy_body_names": self._watch_proxy_body_names}
+                    if self._watch_proxy_body_names
+                    else {}
+                )
                 refresh_particle_actors(
                     self.plotter,
                     output_dir,
@@ -522,6 +633,7 @@ class _ShellPreviewRuntime(JsonEditorMixin):
                     self._watch_result_catalog,
                     self._particle_visibility,
                     self._particle_time_display,
+                    **refresh_kwargs,
                 )
                 if self._watch_particle_versions != before:
                     try:
@@ -651,6 +763,7 @@ class _ShellPreviewRuntime(JsonEditorMixin):
         if not preserve_context:
             self._live_output_dir = None
             self._live_particle_body_names = set()
+            self._live_proxy_body_names = set()
             self._live_particle_colours = {}
             self._live_particle_versions = {}
         elif not preserve_replay:
@@ -674,6 +787,7 @@ class _ShellPreviewRuntime(JsonEditorMixin):
     def _render_replay_snapshot(
         self, sequence: float, body_snapshots: dict[str, Path]
     ) -> bool:
+        from sphinxsim.results import promote_surface_cell_data
         from sphinxsim.visualization.live_particles import add_or_update_particle_actor
 
         updated = False
@@ -688,6 +802,7 @@ class _ShellPreviewRuntime(JsonEditorMixin):
                 continue
             if getattr(mesh, "n_points", None) == 0:
                 continue
+            mesh = promote_surface_cell_data(mesh)
             updated = True
             self._live_particle_versions[body_name] = (str(vtp_path), sequence)
             actor = add_or_update_particle_actor(
@@ -701,7 +816,8 @@ class _ShellPreviewRuntime(JsonEditorMixin):
                 self._particle_visibility.add_actor(
                     body_name, actor, mesh, initialized=not generation
                 )
-            self._update_particle_time(body_name, mesh, generation=generation)
+            if body_name not in self._live_proxy_body_names:
+                self._update_particle_time(body_name, mesh, generation=generation)
         if updated and self.plotter is not None:
             self.plotter.render()
         return updated
@@ -732,38 +848,9 @@ class _ShellPreviewRuntime(JsonEditorMixin):
             toolbar = QtWidgets.QToolBar("Replay Controls", app_window)
             toolbar.setObjectName("sphinxsim-replay-toolbar")
             toolbar.setMovable(True)
-            toolbar.setStyleSheet(
-                "QToolBar#sphinxsim-replay-toolbar { "
-                "background: #202329; border: 0; border-bottom: 1px solid #3b4049; "
-                "spacing: 4px; padding: 2px 6px; }"
-                "QToolBar#sphinxsim-replay-toolbar QLabel { color: #d8dce3; padding: 0 4px; }"
-                "QToolBar#sphinxsim-replay-toolbar QToolButton { "
-                "min-width: 28px; min-height: 24px; padding: 2px 6px; "
-                "background: #24272d; color: #f0f2f5; border: 1px solid #4a505b; border-radius: 3px; "
-                "font-weight: 600; }"
-                "QToolBar#sphinxsim-replay-toolbar QToolButton:hover { "
-                "background: #30343c; color: #ffffff; border-color: #75a9d0; }"
-                "QToolBar#sphinxsim-replay-toolbar QToolButton:pressed, "
-                "QToolBar#sphinxsim-replay-toolbar QToolButton:checked { "
-                "background: #315f8c; color: #ffffff; border-color: #80bde8; }"
-                "QToolBar#sphinxsim-replay-toolbar QToolButton:disabled { "
-                "background: #202329; color: #68707a; border-color: #343a43; }"
-                "QToolBar#sphinxsim-replay-toolbar QSpinBox { "
-                "min-height: 22px; min-width: 84px; padding: 1px 6px; "
-                "background: #181a1f; color: #f0f2f5; border: 1px solid #4a505b; border-radius: 3px; }"
-                "QToolBar#sphinxsim-replay-toolbar QComboBox { "
-                "min-height: 22px; padding: 1px 6px; "
-                "background: #181a1f; color: #f0f2f5; border: 1px solid #4a505b; border-radius: 3px; }"
-                "QToolBar#sphinxsim-replay-toolbar QComboBox QAbstractItemView { "
-                "background: #181a1f; color: #f0f2f5; selection-background-color: #315f8c; }"
-                "QToolBar#sphinxsim-replay-toolbar QSlider::groove:horizontal { "
-                "height: 6px; background: #15171c; border: 1px solid #3b4049; border-radius: 3px; }"
-                "QToolBar#sphinxsim-replay-toolbar QSlider::sub-page:horizontal { "
-                "background: #3d75ab; border-radius: 3px; }"
-                "QToolBar#sphinxsim-replay-toolbar QSlider::handle:horizontal { "
-                "width: 12px; margin: -4px 0; background: #e6e8ec; "
-                "border: 1px solid #5794cf; border-radius: 6px; }"
-            )
+            from sphinxsim.ui.theme import replay_toolbar_stylesheet
+
+            toolbar.setStyleSheet(replay_toolbar_stylesheet())
 
             mode = QtWidgets.QComboBox(toolbar)
             mode.setObjectName("sphinxsim-replay-mode")
@@ -1061,6 +1148,11 @@ class _ShellPreviewRuntime(JsonEditorMixin):
 
                 self._live_result_catalog = ResultCatalog()
             previous_versions = self._live_particle_versions.copy()
+            refresh_kwargs = (
+                {"proxy_body_names": self._live_proxy_body_names}
+                if self._live_proxy_body_names
+                else {}
+            )
             refresh_particle_actors(
                 self.plotter,
                 self._live_output_dir,
@@ -1069,6 +1161,7 @@ class _ShellPreviewRuntime(JsonEditorMixin):
                 self._live_result_catalog,
                 self._particle_visibility,
                 self._particle_time_display,
+                **refresh_kwargs,
             )
             if self._live_particle_versions != previous_versions:
                 self.plotter.render()
@@ -1223,6 +1316,7 @@ class _ShellPreviewRuntime(JsonEditorMixin):
         self._stop_live_refresh()
         self._live_output_dir = self._animation_output_dir
         self._live_particle_body_names = set(self._animation_particle_body_names)
+        self._live_proxy_body_names = set(self._animation_proxy_body_names)
         self._live_particle_colours = dict(self._animation_particle_colours)
         self._live_particle_versions = {
             body_name: float("-inf")
@@ -1279,10 +1373,21 @@ class _ShellPreviewRuntime(JsonEditorMixin):
             print("✅ Simulation initialized")
         except Exception as exc:
             self.discard_pending_simulation()
+            try:
+                self._mark_trial_finished("failed", error=str(exc)[:500])
+            except (OSError, RuntimeError, TypeError, ValueError) as state_exc:
+                print(
+                    f"❌ Could not record staged trial failure: {state_exc}",
+                    file=sys.stderr,
+                )
+            self._workspace_simulation_state = "Simulation: initialization failed"
+            self._sync_workspace_simulation_status()
             print(f"❌ Simulation initialization failed: {exc}", file=sys.stderr)
             return 1
 
         self._pending_initialized = True
+        self._workspace_simulation_state = "Simulation: initialized"
+        self._sync_workspace_simulation_status()
         if self.plotter is not None:
             try:
                 self._show_initialized_particles()
@@ -1297,7 +1402,16 @@ class _ShellPreviewRuntime(JsonEditorMixin):
 
         if self._live_output_dir is None:
             raise RuntimeError("The simulation output directory is unavailable.")
-        frames = ResultCatalog().latest(self._live_output_dir, sorted(self._live_particle_body_names))
+        latest_kwargs = (
+            {"allow_missing_time_names": self._live_proxy_body_names}
+            if self._live_proxy_body_names
+            else {}
+        )
+        frames = ResultCatalog().latest(
+            self._live_output_dir,
+            sorted(self._live_particle_body_names),
+            **latest_kwargs,
+        )
         if not frames:
             raise RuntimeError(f"No initial body-state snapshots found in {self._live_output_dir}.")
         for body_name, frame in frames.items():
@@ -1310,7 +1424,8 @@ class _ShellPreviewRuntime(JsonEditorMixin):
             )
             if self._particle_visibility is not None:
                 self._particle_visibility.add_actor(body_name, actor, mesh, initialized=True)
-            self._update_particle_time(body_name, mesh)
+            if body_name not in self._live_proxy_body_names:
+                self._update_particle_time(body_name, mesh)
         self.plotter.render()
 
     def _update_particle_time(self, body: str, mesh: Any, *, generation: bool = False) -> None:
@@ -1330,11 +1445,19 @@ class _ShellPreviewRuntime(JsonEditorMixin):
                 file=sys.stderr,
             )
             return 1
+        if self._trial_store is not None and self._trial_id is not None:
+            try:
+                self._mark_trial_finished("running")
+            except (OSError, RuntimeError, TypeError, ValueError) as exc:
+                print(f"❌ Could not start staged trial: {exc}", file=sys.stderr)
+                return 1
         runtime_config_path = self._pending_runtime_config_path
         self._pending_simulation = None
         self._pending_runtime_config_path = None
         self._pending_initialized = False
         self._animation_run_succeeded = False
+        self._workspace_simulation_state = "Simulation: running"
+        self._sync_workspace_simulation_status()
         previous_thread = self._live_run_thread
         run_thread: Thread | None = None
         run_started = False
@@ -1347,14 +1470,39 @@ class _ShellPreviewRuntime(JsonEditorMixin):
             def run_simulation() -> None:
                 try:
                     simulation.run()
-                    self._animation_run_succeeded = True
-                    print("✅ Simulation completed successfully!")
+                    if getattr(simulation, "_is_subprocess_simulation", False) is True:
+                        simulation.close()
+                    _remove_temporary_file(runtime_config_path, "preview configuration")
                 except Exception as exc:
+                    try:
+                        self._mark_trial_finished("failed", error=str(exc))
+                    except (OSError, RuntimeError, TypeError, ValueError) as state_exc:
+                        print(
+                            f"❌ Could not record staged trial failure: {state_exc}",
+                            file=sys.stderr,
+                        )
+                    self._workspace_simulation_state = "Simulation: failed"
                     print(f"❌ Continued run failed: {exc}", file=sys.stderr)
+                else:
+                    try:
+                        self._mark_trial_finished("succeeded")
+                    except (OSError, RuntimeError, TypeError, ValueError) as state_exc:
+                        self._workspace_simulation_state = "Simulation: failed"
+                        print(
+                            f"❌ Solver completed, but the staged trial could not be "
+                            f"marked successful: {state_exc}",
+                            file=sys.stderr,
+                        )
+                    else:
+                        self._animation_run_succeeded = True
+                        self._workspace_simulation_state = "Simulation: completed"
+                        print("✅ Simulation completed successfully!")
                 finally:
                     self._animation_run_completed = True
                     if self._active_run_simulation is simulation:
                         self._active_run_simulation = None
+                    if self._live_output_dir is not None:
+                        self._watch_output_dir = self._live_output_dir
                     if getattr(simulation, "_is_subprocess_simulation", False) is True:
                         simulation.close()
                     _remove_temporary_file(runtime_config_path, "preview configuration")
@@ -1373,6 +1521,16 @@ class _ShellPreviewRuntime(JsonEditorMixin):
             return 1
         finally:
             if not run_started:
+                try:
+                    self._mark_trial_finished(
+                        "failed",
+                        error="Solver worker could not be started",
+                    )
+                except (OSError, RuntimeError, TypeError, ValueError) as state_exc:
+                    print(
+                        f"❌ Could not record staged trial failure: {state_exc}",
+                        file=sys.stderr,
+                    )
                 if self._active_run_simulation is simulation:
                     self._active_run_simulation = None
                 if getattr(simulation, "_is_subprocess_simulation", False) is True:
@@ -1380,6 +1538,11 @@ class _ShellPreviewRuntime(JsonEditorMixin):
                 if self._live_run_thread is run_thread:
                     self._live_run_thread = previous_thread
                 _remove_temporary_file(runtime_config_path, "preview configuration")
+
+    def _mark_trial_finished(self, state: str, **details: Any) -> None:
+        if self._trial_store is None or self._trial_id is None:
+            return
+        self._trial_store.transition(self._trial_id, state, **details)
 
     def pump_ui_events(self) -> None:
         """Keep the persistent preview responsive while shell work blocks."""
@@ -2097,6 +2260,705 @@ class _ShellPreviewRuntime(JsonEditorMixin):
         self.last_signature = signature
         return unchanged
 
+    def _workspace_dialog_dir(self) -> Path:
+        if self._project_dir is not None and self._project_dir.is_dir():
+            return self._project_dir
+        if self._last_config_path is not None and self._last_config_path.parent.is_dir():
+            return self._last_config_path.parent
+        if self._preview_path is not None and self._preview_path.parent.is_dir():
+            return self._preview_path.parent
+        return Path.cwd()
+
+    def _parse_config_file(self, path: Path) -> SimulationConfig:
+        from sphinxsim.config.migrations import migrate_legacy_configuration
+
+        payload = json.loads(path.read_text(encoding="utf-8"))
+        migrated = migrate_legacy_configuration(payload)
+        return self.config_type(**migrated)
+
+    def _resolve_project_config_file(self, folder: Path) -> Path | None:
+        from qtpy import QtWidgets
+
+        resolved_dir = Path(folder).resolve()
+        default_config = resolved_dir / "config.json"
+        if default_config.is_file():
+            return default_config
+
+        json_files = sorted(p for p in resolved_dir.glob("*.json") if p.is_file())
+        parent = getattr(self.plotter, "app_window", None)
+        if not json_files:
+            QtWidgets.QMessageBox.warning(
+                parent,
+                "Open Project Folder",
+                f"No JSON configuration file was found in:\n{resolved_dir}",
+            )
+            return None
+        if len(json_files) == 1:
+            return json_files[0]
+
+        valid_configs: list[Path] = []
+        for candidate in json_files:
+            try:
+                self._parse_config_file(candidate)
+            except (OSError, ValueError, TypeError):
+                continue
+            valid_configs.append(candidate)
+        if len(valid_configs) == 1:
+            return valid_configs[0]
+
+        chosen_file, _ = QtWidgets.QFileDialog.getOpenFileName(
+            parent,
+            "Select Simulation Configuration",
+            str(resolved_dir),
+            "JSON (*.json)",
+        )
+        return Path(chosen_file).resolve() if chosen_file else None
+
+    def _open_config_file(self, config_path: Path) -> int:
+        from qtpy import QtWidgets
+
+        resolved_path = Path(config_path).resolve()
+        parent = getattr(self.plotter, "app_window", None)
+        try:
+            config = self._parse_config_file(resolved_path)
+        except (OSError, ValueError, TypeError) as exc:
+            message = f"Could not load configuration {resolved_path.name}: {exc}"
+            editor = self._json_editor if isinstance(self._json_editor, dict) else None
+            status = editor.get("status") if editor is not None else None
+            if status is not None:
+                status.setText(message)
+            QtWidgets.QMessageBox.warning(
+                parent,
+                "Open Configuration Error",
+                f"Could not load {resolved_path}:\n{exc}",
+            )
+            print(f"❌ {message}", file=sys.stderr)
+            return 1
+
+        previous_path = self._preview_path
+        rc = self.show_or_update(
+            config,
+            resolved_config_path=resolved_path,
+            with_particles=False,
+            force=True,
+        )
+        if self._preview_refresh_cancelled:
+            return 0
+        if rc == 0:
+            if previous_path is not None and previous_path != resolved_path:
+                self.stop_file_watch()
+                self._close_replay_toolbar()
+                self._remove_time_series_tab()
+                self._animation_output_dir = None
+                self._animation_particle_body_names = set()
+                self._animation_proxy_body_names = set()
+                self._animation_particle_colours = {}
+                self._animation_config = None
+                self._animation_config_path = None
+                self._animation_run_completed = False
+                self._animation_run_succeeded = False
+            if callable(self._on_config_opened):
+                self._on_config_opened(resolved_path)
+            self._update_workspace_menu_actions()
+        return rc
+
+    def _open_project_folder_dialog(self) -> int:
+        from qtpy import QtWidgets
+
+        parent = getattr(self.plotter, "app_window", None)
+        chosen_dir = QtWidgets.QFileDialog.getExistingDirectory(
+            parent,
+            "Open Project Folder",
+            str(self._workspace_dialog_dir()),
+        )
+        if not chosen_dir:
+            return 0
+        resolved_dir = Path(chosen_dir).resolve()
+        config_file = self._resolve_project_config_file(resolved_dir)
+        if config_file is None:
+            return 1
+        self._project_dir = resolved_dir
+        return self._open_config_file(config_file)
+
+    def _open_config_dialog(self) -> int:
+        from qtpy import QtWidgets
+
+        parent = getattr(self.plotter, "app_window", None)
+        chosen_file, _ = QtWidgets.QFileDialog.getOpenFileName(
+            parent,
+            "Open Configuration",
+            str(self._workspace_dialog_dir()),
+            "JSON (*.json)",
+        )
+        if not chosen_file:
+            return 0
+        resolved_file = Path(chosen_file).resolve()
+        self._project_dir = resolved_file.parent
+        return self._open_config_file(resolved_file)
+
+    def _save_configuration_from_menu(self) -> None:
+        editor = self._json_editor if isinstance(self._json_editor, dict) else None
+        shortcut = editor.get("shortcut") if editor is not None else None
+        if shortcut is not None:
+            shortcut.activated.emit()
+
+    def _reload_configuration_from_menu(self) -> None:
+        editor = self._json_editor if isinstance(self._json_editor, dict) else None
+        settings_actions = editor.get("settings_actions", {}) if editor is not None else {}
+        reload_action = settings_actions.get("reload")
+        if reload_action is not None:
+            reload_action.trigger()
+
+    def _save_screenshot_from_menu(self) -> int:
+        from qtpy import QtWidgets
+
+        if self.plotter is None:
+            return 1
+        parent = getattr(self.plotter, "app_window", None)
+        default_name = (
+            f"{self._last_config_path.stem}_preview.png"
+            if self._last_config_path is not None
+            else "preview.png"
+        )
+        chosen_file, _ = QtWidgets.QFileDialog.getSaveFileName(
+            parent,
+            "Save Screenshot",
+            str(self._workspace_dialog_dir() / default_name),
+            "PNG (*.png)",
+        )
+        if not chosen_file:
+            return 0
+        try:
+            if self._time_series_tabs is not None and self._time_series_tabs.currentIndex() == 1:
+                widget = self._time_series_tabs.currentWidget()
+                pixmap = widget.grab() if widget is not None else None
+                if pixmap is None or pixmap.isNull() or not pixmap.save(chosen_file, "PNG"):
+                    raise RuntimeError("Unable to save time-series screenshot.")
+            else:
+                self.plotter.screenshot(chosen_file)
+            return 0
+        except Exception as exc:
+            QtWidgets.QMessageBox.warning(parent, "Save Screenshot Error", str(exc))
+            return 1
+
+    def _toggle_properties_dock(self, visible: bool | None = None) -> None:
+        editor = self._json_editor if isinstance(self._json_editor, dict) else None
+        dock = editor.get("dock") if editor is not None else None
+        if dock is not None:
+            target = (not dock.isVisible()) if visible is None else bool(visible)
+            dock.setVisible(target)
+
+    def _reset_workspace_layout(self) -> None:
+        app_window = getattr(self.plotter, "app_window", None)
+        editor = self._json_editor if isinstance(self._json_editor, dict) else None
+        dock = editor.get("dock") if editor is not None else None
+        if app_window is not None and dock is not None:
+            try:
+                from qtpy import QtCore
+
+                dock.setFloating(False)
+                app_window.addDockWidget(QtCore.Qt.DockWidgetArea.RightDockWidgetArea, dock)
+                dock.setVisible(True)
+                app_window.resizeDocks([dock], [360], QtCore.Qt.Orientation.Horizontal)
+            except Exception:
+                pass
+        reset_camera = getattr(self.plotter, "reset_camera", None)
+        if callable(reset_camera):
+            try:
+                reset_camera()
+            except Exception:
+                pass
+        self._update_workspace_menu_actions()
+
+    def _reset_workspace_settings(self) -> None:
+        from sphinxsim.ui.theme import DEFAULT_THEME, clear_saved_theme_preference
+
+        clear_saved_theme_preference()
+        self.apply_theme(DEFAULT_THEME, persist=False)
+        self._reset_workspace_layout()
+
+    def set_workspace_status(self, section: str, message: str) -> None:
+        """Update one persistent status segment in the shell workspace status bar."""
+        if section not in self._workspace_status_parts:
+            raise ValueError(f"Unknown workspace status section: {section}")
+        self._workspace_status_parts[section] = message
+        combined = "   |   ".join(
+            message for message in self._workspace_status_parts.values() if message
+        )
+        if combined == self._last_workspace_status_message:
+            return
+        self._last_workspace_status_message = combined
+        app_window = getattr(self.plotter, "app_window", None)
+        if app_window is None:
+            return
+        status_bar = getattr(app_window, "statusBar", None)
+        if callable(status_bar):
+            status_bar().showMessage(combined)
+
+    def _sync_workspace_simulation_status(self) -> None:
+        self.set_workspace_status("simulation", self._workspace_simulation_state)
+
+    def _update_workspace_menu_actions(self) -> None:
+        editor = self._json_editor if isinstance(self._json_editor, dict) else None
+        has_editor = editor is not None
+        settings_actions = editor.get("settings_actions", {}) if editor is not None else {}
+        if "save" in self._workspace_menu_actions:
+            self._workspace_menu_actions["save"].setEnabled(has_editor)
+        if "reload" in self._workspace_menu_actions:
+            self._workspace_menu_actions["reload"].setEnabled("reload" in settings_actions)
+        if "screenshot" in self._workspace_menu_actions:
+            self._workspace_menu_actions["screenshot"].setEnabled(self.plotter is not None)
+        for key in ("preview", "particles", "run", "initialize"):
+            action = self._workspace_menu_actions.get(key)
+            if action is None:
+                continue
+            enabled = self._workspace_menu_actions.get(f"{key}_enabled")
+            action.setEnabled(bool(enabled()) if callable(enabled) else has_editor)
+        for key in ("render", "fluid-render", "vtk-animation", "cycles-animation", "cycles-bundle"):
+            action = self._workspace_menu_actions.get(key)
+            if action is None:
+                continue
+            enabled = self._workspace_menu_actions.get(f"{key}_enabled")
+            action.setEnabled(bool(enabled()) if callable(enabled) else has_editor)
+        properties_action = self._workspace_menu_actions.get("properties")
+        if properties_action is not None:
+            properties_action.setEnabled(has_editor)
+        setting_properties_action = self._workspace_menu_actions.get("setting_properties")
+        if setting_properties_action is not None:
+            dock = editor.get("dock") if editor is not None else None
+            setting_properties_action.setEnabled(dock is not None)
+            setting_properties_action.setChecked(bool(dock is not None and dock.isVisible()))
+        theme_actions = self._workspace_menu_actions.get("theme_actions") or {}
+        if theme_actions:
+            from sphinxsim.ui.theme import get_theme_name
+
+            active_theme = get_theme_name()
+            for theme_key, action in theme_actions.items():
+                action.setChecked(theme_key == active_theme)
+
+    def _install_workspace_menu_bar(self) -> None:
+        app_window = getattr(self.plotter, "app_window", None)
+        menu_bar_fn = getattr(app_window, "menuBar", None)
+        if app_window is None or not callable(menu_bar_fn):
+            return
+        try:
+            from qtpy import QtWidgets
+        except ImportError:
+            return
+
+        menu_bar = menu_bar_fn()
+        if not isinstance(menu_bar, QtWidgets.QMenuBar):
+            return
+        if (
+            menu_bar.findChild(QtWidgets.QMenu, "sphinxsim-menu-simulation") is not None
+            and menu_bar.findChild(QtWidgets.QMenu, "sphinxsim-menu-setting") is not None
+            and len(menu_bar.actions()) == 4
+        ):
+            self._update_workspace_menu_actions()
+            return
+
+        menu_bar.clear()
+        from sphinxsim.ui.theme import install_integrated_title_bar
+
+        install_integrated_title_bar(app_window)
+        menu_state: dict[str, Any] = {}
+        simulation_menu = menu_bar.addMenu("Simulation")
+        simulation_menu.setObjectName("sphinxsim-menu-simulation")
+        project_menu = simulation_menu.addMenu("Project")
+        project_menu.setObjectName("sphinxsim-menu-project")
+        open_project_action = project_menu.addAction("Open Project Folder…")
+        open_project_action.setObjectName("sphinxsim-action-open-project")
+        open_project_action.triggered.connect(lambda _checked=False: self._open_project_folder_dialog())
+        open_config_action = project_menu.addAction("Open Configuration…")
+        open_config_action.setObjectName("sphinxsim-action-open-config")
+        open_config_action.triggered.connect(lambda _checked=False: self._open_config_dialog())
+
+        preview_menu = simulation_menu.addMenu("Preview")
+        preview_menu.setObjectName("sphinxsim-menu-preview")
+        preview_actions = {}
+        for key, label, callback, enabled in self._preview_menu_actions():
+            action = preview_menu.addAction(label)
+            action.setObjectName(f"sphinxsim-action-{key}")
+            action.triggered.connect(lambda _checked=False, fn=callback: fn())
+            preview_actions[key] = action
+            menu_state[f"{'preview' if key == 'with-geometry' else 'particles'}_enabled"] = enabled
+
+        run_menu = simulation_menu.addMenu("Run Simulation")
+        run_menu.setObjectName("sphinxsim-menu-run")
+        run_actions = {}
+        for key, label, callback, enabled in self._simulation_properties_actions():
+            action = run_menu.addAction(label)
+            action.setObjectName(f"sphinxsim-action-{key}")
+            action.triggered.connect(lambda _checked=False, fn=callback: fn())
+            run_actions[key] = action
+            action_key = "run" if key == "run" else "initialize"
+            menu_state[f"{action_key}_enabled"] = enabled
+
+        render_menu = simulation_menu.addMenu("Render")
+        render_menu.setObjectName("sphinxsim-menu-render")
+        render_actions = {}
+        render_key_mapping = {
+            "cycles-render": "render",
+            "cycles-fluid-surface": "fluid-render",
+            "vtk-animation": "vtk-animation",
+            "cycles-animation": "cycles-animation",
+            "cycles-export-bundle": "cycles-bundle",
+        }
+        for key, label, callback, enabled in self._render_menu_actions():
+            action = render_menu.addAction(label)
+            action.setObjectName(f"sphinxsim-action-{key}")
+            action.triggered.connect(lambda _checked=False, fn=callback: fn())
+            render_actions[key] = action
+            menu_state[f"{render_key_mapping[key]}_enabled"] = enabled
+
+        configuration_menu = simulation_menu.addMenu("Configuration")
+        configuration_menu.setObjectName("sphinxsim-menu-configuration")
+        save_action = configuration_menu.addAction("Save Configuration")
+        save_action.setObjectName("sphinxsim-action-save")
+        save_action.triggered.connect(lambda _checked=False: self._save_configuration_from_menu())
+        reload_action = configuration_menu.addAction("Reload Configuration")
+        reload_action.setObjectName("sphinxsim-action-reload")
+        reload_action.triggered.connect(lambda _checked=False: self._reload_configuration_from_menu())
+
+        view_menu = simulation_menu.addMenu("View")
+        view_menu.setObjectName("sphinxsim-menu-view")
+        properties_action = view_menu.addAction("Properties")
+        properties_action.setObjectName("sphinxsim-action-properties")
+        properties_action.triggered.connect(
+            lambda _checked=False: self._toggle_properties_dock()
+        )
+        fit_action = view_menu.addAction("Fit Model")
+        fit_action.setObjectName("sphinxsim-action-fit")
+        fit_action.triggered.connect(lambda _checked=False: self.plotter.reset_camera())
+        screenshot_action = view_menu.addAction("Save Screenshot…")
+        screenshot_action.setObjectName("sphinxsim-action-screenshot")
+        screenshot_action.triggered.connect(lambda _checked=False: self._save_screenshot_from_menu())
+        exit_action = simulation_menu.addAction("Exit")
+        exit_action.setObjectName("sphinxsim-action-exit")
+
+        def exit_workspace(_checked: bool = False) -> None:
+            if app_window.close():
+                self._shell_exit_requested = True
+
+        exit_action.triggered.connect(exit_workspace)
+
+        investigation_menu = menu_bar.addMenu("Investigation")
+        investigation_menu.setObjectName("sphinxsim-menu-investigation")
+        investigation_labels = (
+            ("new", "New investigation…"),
+            ("open", "Open investigation…"),
+            ("return-to-case", "Return to current configuration"),
+            ("add-run", "Add current configuration as run"),
+            ("manage-runs", "Manage runs…"),
+            ("compare-runs", "Compare runs…"),
+            ("animate-run", "Animate run…"),
+            ("compare-series", "Compare time series…"),
+            ("export", "Export investigation…"),
+        )
+        investigation_actions = {}
+        for key, label in investigation_labels:
+            action = investigation_menu.addAction(label)
+            action.setObjectName(f"sphinxsim-action-investigation-{key}")
+            action.triggered.connect(
+                lambda _checked=False, action_key=key: (
+                    self._shell_investigation_action_callback(action_key)
+                    if self._shell_investigation_action_callback is not None
+                    else None
+                )
+            )
+            investigation_actions[key] = action
+
+        setting_menu = menu_bar.addMenu("Setting")
+        setting_menu.setObjectName("sphinxsim-menu-setting")
+        from sphinxsim.ui.theme import get_theme_name
+
+        theme_menu = setting_menu.addMenu("Theme")
+        theme_menu.setObjectName("sphinxsim-menu-theme")
+        theme_group = QtWidgets.QActionGroup(theme_menu) if hasattr(QtWidgets, "QActionGroup") else None
+        if theme_group is None:
+            from qtpy import QtGui
+
+            theme_group = QtGui.QActionGroup(theme_menu)
+        theme_group.setExclusive(True)
+        current_theme = get_theme_name()
+        theme_actions = {}
+        for theme_key, label in (("dark", "Dark"), ("light", "Light")):
+            theme_action = theme_menu.addAction(label)
+            theme_action.setObjectName(f"sphinxsim-action-theme-{theme_key}")
+            theme_action.setCheckable(True)
+            theme_action.setChecked(theme_key == current_theme)
+            theme_action.triggered.connect(
+                lambda _checked=False, selected=theme_key: self.apply_theme(
+                    selected, persist=True
+                )
+            )
+            theme_group.addAction(theme_action)
+            theme_actions[theme_key] = theme_action
+        setting_menu.addSeparator()
+        setting_properties_action = setting_menu.addAction("Properties Panel")
+        setting_properties_action.setObjectName("sphinxsim-action-setting-properties")
+        setting_properties_action.setCheckable(True)
+        setting_properties_action.triggered.connect(
+            lambda checked=False: self._toggle_properties_dock(checked)
+        )
+        reset_layout_action = setting_menu.addAction("Reset Window Layout")
+        reset_layout_action.setObjectName("sphinxsim-action-setting-reset-layout")
+        reset_layout_action.triggered.connect(
+            lambda _checked=False: self._reset_workspace_layout()
+        )
+        setting_menu.addSeparator()
+        reset_settings_action = setting_menu.addAction("Reset Settings to Defaults")
+        reset_settings_action.setObjectName("sphinxsim-action-setting-reset-defaults")
+        reset_settings_action.triggered.connect(
+            lambda _checked=False: self._reset_workspace_settings()
+        )
+
+        help_menu = menu_bar.addMenu("Help")
+        help_menu.setObjectName("sphinxsim-menu-help")
+        help_action = help_menu.addAction("About SPHinXsim")
+        help_action.setObjectName("sphinxsim-action-help")
+        help_action.triggered.connect(
+            lambda _checked=False: QtWidgets.QMessageBox.about(
+                app_window,
+                "About SPHinXsim",
+                "SPHinXsim interactive simulation workspace.",
+            )
+        )
+
+        self._workspace_menu_actions = {
+            "open_project": open_project_action,
+            "open_config": open_config_action,
+            "save": save_action,
+            "reload": reload_action,
+            "screenshot": screenshot_action,
+            "exit": exit_action,
+            "preview": preview_actions.get("with-geometry"),
+            "particles": preview_actions.get("with-particles"),
+            "run": run_actions.get("run"),
+            "initialize": run_actions.get("initialize-only"),
+            "render": render_actions.get("cycles-render"),
+            "fluid-render": render_actions.get("cycles-fluid-surface"),
+            "vtk-animation": render_actions.get("vtk-animation"),
+            "cycles-animation": render_actions.get("cycles-animation"),
+            "cycles-bundle": render_actions.get("cycles-export-bundle"),
+            "investigation": investigation_actions,
+            "properties": properties_action,
+            "setting_properties": setting_properties_action,
+            "reset_layout": reset_layout_action,
+            "reset_settings": reset_settings_action,
+            "theme_actions": theme_actions,
+            **menu_state,
+        }
+        for menu in (
+            simulation_menu, preview_menu, run_menu, render_menu,
+            configuration_menu, view_menu, investigation_menu, setting_menu,
+            theme_menu,
+        ):
+            menu.aboutToShow.connect(self._update_workspace_menu_actions)
+        if self._workspace_status_timer is None:
+            from qtpy import QtCore
+
+            self._workspace_status_timer = QtCore.QTimer(app_window)
+            self._workspace_status_timer.setInterval(500)
+            self._workspace_status_timer.timeout.connect(
+                self._sync_workspace_simulation_status
+            )
+            self._workspace_status_timer.start()
+        self._update_workspace_menu_actions()
+        self._sync_workspace_simulation_status()
+
+    def _create_workspace_plotter(self, background_plotter_cls: Any) -> Any:
+        self.plotter = background_plotter_cls(
+            title="SPHinXsim - Simulation Workspace",
+            show=True,
+            shape=(1, 1),
+            border=False,
+            window_size=(1400, 800),
+            menu_bar=False,
+            editor=False,
+            app_window_class=_shell_preview_window_class(),
+            # Avoid loading pyvistaqt's bundled PNG icon, whose invalid ICC
+            # metadata causes noisy libpng warnings on some Windows builds.
+            update_app_icon=False,
+        )
+        self._using_background_plotter = True
+        self._watch_preview_window_close()
+        apply_workspace_window_theme(getattr(self.plotter, "app_window", None))
+        self._install_workspace_menu_bar()
+        return self.plotter
+
+    def apply_theme(self, theme: str | None = None, *, persist: bool = False) -> None:
+        """Apply *theme* across the workspace window, editor, replay toolbar, tabs, and viewport."""
+        from sphinxsim.ui.theme import (
+            apply_viewport_theme,
+            get_theme,
+            replay_toolbar_stylesheet,
+            save_theme_preference,
+            set_theme,
+            viewport_label_colors,
+        )
+
+        tokens = set_theme(theme) if theme is not None else set_theme("dark")
+        if persist:
+            save_theme_preference(tokens.name)
+        app_window = getattr(self.plotter, "app_window", None)
+        apply_workspace_window_theme(app_window, tokens.name)
+        if self._json_editor is not None:
+            editor_apply = self._json_editor.get("apply_theme")
+            if callable(editor_apply):
+                editor_apply(tokens.name)
+        if self._replay_toolbar is not None:
+            self._replay_toolbar.setStyleSheet(replay_toolbar_stylesheet(tokens))
+        if app_window is not None:
+            central = app_window.centralWidget()
+            tabs_apply = getattr(central, "_sphinxsim_apply_theme", None)
+            if callable(tabs_apply):
+                tabs_apply(tokens.name)
+        visualizer = getattr(self, "_preview_visualizer", None)
+        if visualizer is not None and self.plotter is not None:
+            for entry in getattr(visualizer, "_annotation_label_actors", ()):
+                role = entry.get("theme_role")
+                if role is None:
+                    path = entry.get("config_path") or ""
+                    if path == "gravity":
+                        role = "gravity"
+                    elif path.startswith("observers"):
+                        role = "observer"
+                    elif "constraints" in path:
+                        role = "constraint"
+                    elif "oriented_boxes" in path:
+                        role = "box"
+                    else:
+                        role = "body"
+                text_color, bg_color = viewport_label_colors(tokens, role)
+                entry["text_color"] = text_color
+                options = dict(entry.get("label_options") or {})
+                options["shape_color"] = bg_color
+                options["background_color"] = bg_color
+                entry["label_options"] = options
+                self._rebuild_label_actor(entry, int(entry.get("font_size", 9)))
+            domain_actor = getattr(visualizer, "_domain_actor", None)
+            if domain_actor is not None:
+                try:
+                    domain_actor.GetProperty().SetColor(*tokens.viewport_domain_color)
+                except Exception:
+                    pass
+            renderers = getattr(self.plotter, "renderers", None)
+            if renderers is not None and len(renderers) >= 2:
+                try:
+                    actors_map = getattr(renderers[1], "actors", None) or {}
+                    for actor_name in ("preview-sidebar-title", "preview-sidebar-content"):
+                        text_actor = actors_map.get(actor_name)
+                        if text_actor is not None and hasattr(text_actor, "GetTextProperty"):
+                            text_actor.GetTextProperty().SetColor(*tokens.viewport_text_color)
+                except Exception:
+                    pass
+            visibility = getattr(self, "_particle_visibility", None)
+            legend_entries = getattr(visualizer, "_legend_entries", None)
+            if visibility is not None and getattr(visibility, "bodies", None):
+                try:
+                    visibility._update_legend()
+                    visualizer.legend_actor = visibility.legend
+                except Exception:
+                    pass
+            elif legend_entries:
+                try:
+                    from sphinxsim.visualization.preview import _draw_legend
+
+                    self.plotter.subplot(0, 0)
+                    remove_legend = getattr(self.plotter, "remove_legend", None)
+                    if callable(remove_legend):
+                        remove_legend()
+                    visualizer.legend_actor = _draw_legend(
+                        self.plotter, legend_entries, theme=tokens.name
+                    )
+                except Exception:
+                    pass
+            elif getattr(visualizer, "legend_actor", None) is not None:
+                legend = visualizer.legend_actor
+                try:
+                    legend.SetBackgroundColor(*tokens.viewport_sidebar_bg)
+                except Exception:
+                    pass
+                try:
+                    legend.GetEntryTextProperty().SetColor(*tokens.viewport_text_color)
+                except Exception:
+                    pass
+            try:
+                self.plotter.subplot(0, 0)
+            except Exception:
+                pass
+            try:
+                show_grid = getattr(visualizer, "_show_grid", None)
+                if callable(show_grid):
+                    show_grid(self.plotter, tokens.viewport_axis_color)
+                else:
+                    self.plotter.show_grid(
+                        font_size=10, color=tokens.viewport_axis_color, bold=False
+                    )
+            except Exception:
+                pass
+        apply_viewport_theme(self.plotter, tokens)
+        menu_actions = getattr(self, "_workspace_menu_actions", None) or {}
+        for theme_key, action in (menu_actions.get("theme_actions") or {}).items():
+            action.setChecked(theme_key == tokens.name)
+
+    def open_workspace(self) -> int:
+        """Open the empty Simulation Workspace Qt window ready to load a project."""
+        if self.plotter is not None:
+            if self._using_background_plotter:
+                self._install_workspace_menu_bar()
+            return 0
+
+        if sys.platform.startswith("linux"):
+            os.environ.setdefault("QT_QPA_PLATFORM", "xcb")
+        from sphinxsim.ui.theme import (
+            THEME_ENV_VAR,
+            get_theme_name,
+            load_saved_theme,
+            set_theme,
+        )
+
+        if not os.environ.get(THEME_ENV_VAR, "").strip():
+            set_theme(load_saved_theme(get_theme_name()))
+        try:
+            import pyvista as _pv  # noqa: F401
+            from pyvistaqt import BackgroundPlotter  # type: ignore[import]
+        except Exception:
+            return 1
+
+        try:
+            self._create_workspace_plotter(BackgroundPlotter)
+        except Exception:
+            self.plotter = None
+            self._using_background_plotter = False
+            return 1
+
+        from sphinxsim.ui.theme import get_theme
+
+        set_bg = getattr(self.plotter, "set_background", None)
+        if callable(set_bg):
+            try:
+                set_bg(get_theme().viewport_main_bg)
+            except Exception:
+                pass
+        app_window = getattr(self.plotter, "app_window", None)
+        status_bar_fn = getattr(app_window, "statusBar", None)
+        if callable(status_bar_fn):
+            try:
+                status_bar_fn().showMessage(
+                    "No configuration loaded. Use Simulation → Project to open a project or configuration."
+                )
+            except Exception:
+                pass
+        render = getattr(self.plotter, "render", None)
+        if callable(render):
+            try:
+                render()
+            except Exception:
+                pass
+        return 0
+
     def _preview_menu_actions(
         self,
     ) -> list[tuple[str, str, Callable[[], int], Callable[[], bool]]]:
@@ -2284,7 +3146,7 @@ class _ShellPreviewRuntime(JsonEditorMixin):
         """Render VTK animation by updating and screenshotting the active preview."""
         from sphinxsim.results import _collect_sequence_frames, resolve_run_data_dir
         from sphinxsim.visualization.animation import animation_frame_directory, encode_video
-        from sphinxsim.visualization.preview import _body_colour
+        from sphinxsim.visualization.preview import _body_colour, proxy_observer_names
 
         if self.plotter is None:
             raise RuntimeError("No active shell preview is available")
@@ -2296,13 +3158,18 @@ class _ShellPreviewRuntime(JsonEditorMixin):
             + self._last_config.continuum_bodies
             + self._last_config.solid_bodies
         )
+        proxy_names = proxy_observer_names(self._last_config)
+        body_names = [body.name for body in bodies] + sorted(proxy_names)
         snapshots = _collect_sequence_frames(
-            resolve_run_data_dir(output_dir), [body.name for body in bodies]
+            resolve_run_data_dir(output_dir),
+            body_names,
+            allow_missing_time_names=proxy_names,
         )
         if not snapshots:
             raise RuntimeError("No completed simulation particle frames are available")
+        self._live_proxy_body_names = set(proxy_names)
         self._live_particle_colours.update({
-            body.name: _body_colour(body.name, self._last_config) for body in bodies
+            name: _body_colour(name, self._last_config) for name in body_names
         })
         rendered_files: list[str] = []
         with animation_frame_directory(sequence_dir, destination, ffmpeg_executable) as frame_dir:
@@ -2643,6 +3510,7 @@ class _ShellPreviewRuntime(JsonEditorMixin):
                 self._preview_refresh_cancelled = True
                 print("Preview canceled; unapplied editor changes were preserved.")
                 return 0
+            self._update_workspace_menu_actions()
         unchanged = self._is_unchanged(
             config,
             resolved_config_path=resolved_config_path,
@@ -2650,6 +3518,9 @@ class _ShellPreviewRuntime(JsonEditorMixin):
         )
         if not force and unchanged:
             print("ℹ️ Preview unchanged; keeping existing window.")
+            self.set_workspace_status(
+                "configuration", f"Configuration: {resolved_config_path.name}"
+            )
             return 0
 
         from sphinxsim.visualization.preview import ConfigVisualizer
@@ -2659,13 +3530,41 @@ class _ShellPreviewRuntime(JsonEditorMixin):
             self._preview_visibility = {}
             self._preview_geometry_clipping = {}
         self._preview_path = resolved_config_path
-        visualizer = ConfigVisualizer(
-            config,
-            PROJECT_ROOT,
-            config_path=resolved_config_path,
-            off_screen=False,
-            visibility=self._preview_visibility,
+        trial_store = (
+            self._trial_store_factory(resolved_config_path)
+            if self._trial_store_factory is not None
+            else None
         )
+        output_root = None
+        if trial_store is not None:
+            if with_particles:
+                self.discard_pending_simulation()
+                try:
+                    trial_record = trial_store.begin(
+                        resolved_config_path,
+                        preserve_restart=getattr(config, "restart", None) is not None,
+                    )
+                except Exception as exc:
+                    print(f"❌ Could not prepare staged trial: {exc}", file=sys.stderr)
+                    return 1
+                self._trial_store = trial_store
+                self._trial_id = trial_record["trial_id"]
+            else:
+                self._trial_store = trial_store
+                record = trial_store.record()
+                self._trial_id = record["trial_id"] if record is not None else None
+            output_root = trial_store.output_root
+        visualizer_kwargs = {
+            "config_path": resolved_config_path,
+            "off_screen": False,
+            "visibility": self._preview_visibility,
+        }
+        if trial_store is not None:
+            visualizer_kwargs.update(
+                output_root=output_root,
+                keep_existing_output=with_particles,
+            )
+        visualizer = ConfigVisualizer(config, PROJECT_ROOT, **visualizer_kwargs)
 
         ndim = visualizer._spatial_dim()
         preserve_camera = (
@@ -2714,19 +3613,7 @@ class _ShellPreviewRuntime(JsonEditorMixin):
             if self.plotter is None:
                 created_plotter = True
                 if BackgroundPlotter is not None:
-                    self.plotter = BackgroundPlotter(
-                        title="SPHinXsim - Simulation Workspace",
-                        show=True,
-                        shape=(1, 1),
-                        border=False,
-                        window_size=(1400, 800),
-                        app_window_class=_shell_preview_window_class(),
-                        # Avoid loading pyvistaqt's bundled PNG icon, whose
-                        # invalid ICC metadata causes noisy libpng warnings on
-                        # some Windows builds.
-                        update_app_icon=False,
-                    )
-                    self._using_background_plotter = True
+                    self._create_workspace_plotter(BackgroundPlotter)
                 else:
                     self.plotter = pv.Plotter(
                         title="SPHinXsim - Simulation Workspace",
@@ -2746,7 +3633,6 @@ class _ShellPreviewRuntime(JsonEditorMixin):
                     )
 
             if created_plotter and self._using_background_plotter:
-                self._watch_preview_window_close()
                 self._install_json_editor(
                     config,
                     config_path=resolved_config_path,
@@ -2755,8 +3641,13 @@ class _ShellPreviewRuntime(JsonEditorMixin):
                     simulation_actions=self._simulation_properties_actions(),
                     render_actions=self._render_menu_actions(),
                 )
-                from qtpy import QtWidgets
-                if isinstance(self.plotter, QtWidgets.QWidget):
+                self._update_workspace_menu_actions()
+            if self._using_background_plotter and self._particle_visibility is None:
+                try:
+                    from qtpy import QtWidgets
+                except ImportError:
+                    QtWidgets = None
+                if QtWidgets is not None and isinstance(self.plotter, QtWidgets.QWidget):
                     from sphinxsim.visualization.particle_visibility import (
                         ParticleVisibility, install_particle_menu,
                     )
@@ -2776,6 +3667,17 @@ class _ShellPreviewRuntime(JsonEditorMixin):
             if draw_sidebar is not None:
                 draw_sidebar(self.plotter)
             visualizer._populate_plotter(self.plotter, vtp_dir, latest_particle_vtps)
+            from sphinxsim.visualization.preview import (
+                format_body_overlap_diagnostics,
+                print_body_overlap_diagnostics,
+            )
+
+            overlap_diagnostics = getattr(visualizer, "body_overlap_diagnostics", [])
+            print_body_overlap_diagnostics(overlap_diagnostics)
+            self.set_workspace_status(
+                "geometry",
+                format_body_overlap_diagnostics(overlap_diagnostics),
+            )
             self._preview_visualizer = visualizer
             visualizer.install_visibility_controls(self.plotter)
             if self._particle_visibility is not None:
@@ -2820,7 +3722,7 @@ class _ShellPreviewRuntime(JsonEditorMixin):
                 self._animation_run_completed = False
                 pending_simulation = visualizer.take_particle_simulation()
                 if pending_simulation is not None:
-                    from sphinxsim.visualization.preview import _body_colour
+                    from sphinxsim.visualization.preview import _body_colour, proxy_observer_names
 
                     (
                         self._pending_simulation,
@@ -2828,21 +3730,29 @@ class _ShellPreviewRuntime(JsonEditorMixin):
                     ) = pending_simulation
                     self._pending_initialized = False
                     self._live_output_dir = vtp_dir or (
-                        PROJECT_ROOT / ".build-temp" / "test_simulation" / "output"
+                        trial_store.output_directory
+                        if trial_store is not None
+                        else PROJECT_ROOT / ".build-temp" / "test_simulation" / "output"
                     )
-                    self._live_particle_body_names = visualizer._particle_generation_body_names()
+                    proxy_names = proxy_observer_names(config)
+                    self._live_particle_body_names = (
+                        set(visualizer._particle_generation_body_names()) | proxy_names
+                    )
+                    self._live_proxy_body_names = set(proxy_names)
                     self._live_particle_colours = {
                         body_name: _body_colour(body_name, config)
                         for body_name in self._live_particle_body_names
                     }
                     self._animation_output_dir = self._live_output_dir
                     self._animation_particle_body_names = set(self._live_particle_body_names)
+                    self._animation_proxy_body_names = set(proxy_names)
                     self._animation_particle_colours = dict(self._live_particle_colours)
                     self._animation_config = config
                     self._animation_config_path = resolved_config_path
                 else:
                     self._animation_output_dir = None
                     self._animation_particle_body_names = set()
+                    self._animation_proxy_body_names = set()
                     self._animation_particle_colours = {}
                     self._animation_run_completed = False
             if configure_layout is not None:
@@ -2850,8 +3760,20 @@ class _ShellPreviewRuntime(JsonEditorMixin):
             visualizer._configure_default_view(self.plotter, ndim)
             if preserve_camera:
                 self._restore_camera_state(camera_state)
-            self.plotter.add_axes()
-            self.plotter.show_grid(font_size=10, color=(0.25, 0.25, 0.25), bold=False)
+            from sphinxsim.ui.theme import get_theme
+
+            add_axes = getattr(visualizer, "_add_axes", None)
+            if callable(add_axes):
+                add_axes(self.plotter)
+            else:
+                self.plotter.add_axes()
+            show_grid = getattr(visualizer, "_show_grid", None)
+            if callable(show_grid):
+                show_grid(self.plotter, get_theme().viewport_axis_color)
+            else:
+                self.plotter.show_grid(
+                    font_size=10, color=get_theme().viewport_axis_color, bold=False
+                )
 
             self._install_annotation_hover(visualizer)
 
@@ -2869,6 +3791,15 @@ class _ShellPreviewRuntime(JsonEditorMixin):
             self._preview_spatial_dim = ndim
             if with_particles and self._pending_simulation is not None:
                 self.replay_animation(relaxation=True, _automatic=True)
+            self.set_workspace_status(
+                "configuration", f"Configuration: {resolved_config_path.name}"
+            )
+            self._workspace_simulation_state = (
+                "Simulation: particles ready"
+                if with_particles and self._pending_simulation is not None
+                else "Simulation: preview ready"
+            )
+            self._sync_workspace_simulation_status()
             return 0
         except ImportError as exc:
             self.last_signature = None

@@ -28,6 +28,156 @@ from sphinxsim.desktop.presentation import Presentation
 from sphinxsim.json_editor import JsonPropertyEditor
 
 
+@pytest.mark.skipif(
+    os.environ.get("SPHINXSIM_DESKTOP_TESTS") != "1",
+    reason="Real rendering requires a display; Linux CI runs this under Xvfb",
+)
+@pytest.mark.parametrize("close_method", ["file_exit", "window_close"])
+def test_shell_workspace_close_terminates_process_without_terminal_input(tmp_path, close_method):
+    pytest.importorskip("pyvistaqt")
+    project = Path(__file__).resolve().parents[2]
+    script = """
+import sys
+from qtpy import QtCore
+from sphinxsim import cli
+
+close_method = sys.argv[1]
+
+class InteractiveInput:
+    def isatty(self):
+        return True
+
+    def readline(self, *args):
+        return sys.__stdin__.readline(*args)
+
+sys.stdin = InteractiveInput()
+cli._configure_shell_readline = lambda: None
+open_workspace = cli._ShellPreviewRuntime.open_workspace
+
+def open_and_schedule_exit(runtime):
+    assert open_workspace(runtime) == 0
+    if close_method == "file_exit":
+        close = lambda: runtime._workspace_menu_actions["exit"].trigger()
+    else:
+        close = runtime.plotter.app_window.close
+    QtCore.QTimer.singleShot(200, close)
+    return 0
+
+cli._ShellPreviewRuntime.open_workspace = open_and_schedule_exit
+raise SystemExit(cli.main(["shell"]))
+"""
+    env = os.environ.copy()
+    env["PYTHONPATH"] = os.pathsep.join(
+        part for part in (str(project), env.get("PYTHONPATH", "")) if part
+    )
+    process = subprocess.Popen(
+        [sys.executable, "-c", script, close_method],
+        cwd=tmp_path,
+        env=env,
+        stdin=subprocess.PIPE,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.STDOUT,
+        text=True,
+    )
+    try:
+        try:
+            process.wait(timeout=30)
+        except subprocess.TimeoutExpired:
+            process.kill()
+            output, _ = process.communicate()
+            pytest.fail(f"Shell did not exit while stdin remained open:\n{output}")
+        output, _ = process.communicate()
+        assert process.returncode == 0, output
+        assert "SPHinXsim interactive shell" in output
+    finally:
+        if process.poll() is None:
+            process.kill()
+            process.wait()
+
+
+@pytest.mark.skipif(
+    os.name != "posix" or os.environ.get("SPHINXSIM_DESKTOP_TESTS") != "1",
+    reason="Requires a POSIX pseudo-terminal and a real desktop display",
+)
+@pytest.mark.parametrize("close_method", ["file_exit", "window_close", "terminal_exit"])
+def test_shell_exit_restores_terminal_settings(tmp_path, close_method):
+    import pty
+    import select
+    import termios
+
+    pytest.importorskip("pyvistaqt")
+    project = Path(__file__).resolve().parents[2]
+    script = """
+import sys
+from qtpy import QtCore
+from sphinxsim import cli
+
+close_method = sys.argv[1]
+open_workspace = cli._ShellPreviewRuntime.open_workspace
+
+def open_and_schedule_exit(runtime):
+    assert open_workspace(runtime) == 0
+    if close_method == "file_exit":
+        QtCore.QTimer.singleShot(3000, runtime._workspace_menu_actions["exit"].trigger)
+    elif close_method == "window_close":
+        QtCore.QTimer.singleShot(3000, runtime.plotter.app_window.close)
+    return 0
+
+cli._ShellPreviewRuntime.open_workspace = open_and_schedule_exit
+raise SystemExit(cli.main(["shell"]))
+"""
+    env = os.environ.copy()
+    env["PYTHONPATH"] = os.pathsep.join(
+        part for part in (str(project), env.get("PYTHONPATH", "")) if part
+    )
+    master, slave = pty.openpty()
+    original_settings = termios.tcgetattr(slave)
+    process = None
+    output = bytearray()
+    try:
+        process = subprocess.Popen(
+            [sys.executable, "-c", script, close_method],
+            cwd=tmp_path,
+            env=env,
+            stdin=slave,
+            stdout=slave,
+            stderr=slave,
+        )
+        deadline = time.monotonic() + 30
+        while time.monotonic() < deadline:
+            if select.select([master], [], [], 0.1)[0]:
+                output.extend(os.read(master, 65536))
+            if b"sphinxsim> " in output and not (termios.tcgetattr(slave)[3] & termios.ECHO):
+                break
+            if process.poll() is not None:
+                pytest.fail(f"Shell exited before readline started ({process.returncode}):\n{output.decode(errors='replace')}")
+        else:
+            pytest.fail(f"Shell did not start readline:\n{output.decode(errors='replace')}")
+
+        os.write(master, b"exit\n" if close_method == "terminal_exit" else b"unfinished")
+        try:
+            process.wait(timeout=30)
+        except subprocess.TimeoutExpired:
+            pytest.fail(f"Shell did not exit:\n{output.decode(errors='replace')}")
+        while select.select([master], [], [], 0)[0]:
+            output.extend(os.read(master, 65536))
+        assert process.returncode == 0, output.decode(errors="replace")
+        assert termios.tcgetattr(slave) == original_settings, output.decode(errors="replace")
+        os.write(master, b"terminal-check\n")
+        echoed = bytearray()
+        deadline = time.monotonic() + 2
+        while b"terminal-check" not in echoed and time.monotonic() < deadline:
+            if select.select([master], [], [], 0.1)[0]:
+                echoed.extend(os.read(master, 65536))
+        assert b"terminal-check" in echoed, f"Terminal did not echo input: {echoed!r}"
+    finally:
+        if process is not None and process.poll() is None:
+            process.kill()
+            process.wait()
+        os.close(master)
+        os.close(slave)
+
+
 @pytest.fixture
 def editor(tmp_path):
     app = QtWidgets.QApplication.instance() or QtWidgets.QApplication([])
@@ -677,9 +827,20 @@ def test_desktop_result_keeps_annotation_without_editor_visibility_toggle(
     (result / "manifest.json").write_text(json.dumps({"geometry": [], "bodies": {}}))
     session.reference = {"job_id": "job"}
     session.jobs = SimpleNamespace(
+        root=tmp_path,
         resolve=lambda reference: reference["job_id"],
         job_path=lambda job_id: work,
         results=lambda job_id: {"available": True, "manifest": "manifest.json"},
+    )
+    from sphinxsim.operations import Operations
+
+    monkeypatch.setattr(
+        Operations,
+        "call",
+        lambda self, name, arguments: {
+            "available": True,
+            "manifest": "manifest.json",
+        },
     )
 
     class Actor:
@@ -1244,13 +1405,54 @@ def test_stopping_an_automation_does_not_cancel_jobs_or_prevent_human_editing(ed
     assert json.loads(path.read_text())["geometries"]["global_resolution"]["particle_spacing"] != .08
 
 
+def test_native_run_uses_shared_project_and_submit_operations(editor, monkeypatch):
+    _, _, session, _ = editor
+    from sphinxsim.operations import Operations
+
+    calls = []
+    reference = {
+        "job_id": str(uuid.uuid4()),
+        "request_sha256": "b" * 64,
+    }
+
+    def call(self, name, arguments):
+        calls.append((name, arguments))
+        if name == "project_inspect":
+            return {"entry_file": "config.json", "files": []}
+        return {"state": "queued", "reference": reference}
+
+    monkeypatch.setattr(Operations, "call", call)
+    state = session.status()
+    result = session.handle({
+        "operation": "run",
+        "instance_id": state["instance_id"],
+        "version": state["version"],
+        "expected_hash": state["saved_hash"],
+        "automation_id": "native-human",
+        "submission_id": str(uuid.uuid4()),
+    })
+
+    assert [name for name, _ in calls] == ["project_inspect", "submit"]
+    assert calls[1][1]["kind"] == "run"
+    assert calls[0][1]["config_file"] == "config.json"
+    assert calls[1][1]["project"] == {"entry_file": "config.json", "files": []}
+    assert result["job"]["reference"] == reference
+    assert session.reference == reference
+
+
 def test_translated_native_menus_keep_field_paths_and_trigger_original_actions(editor, tmp_path):
     app, runtime, _, _ = editor
     QtCore.QSettings.setPath(QtCore.QSettings.Format.NativeFormat, QtCore.QSettings.Scope.UserScope, str(tmp_path))
     intents = []
     action = runtime.plotter.app_window.addAction("Particles")
     action.triggered.connect(lambda: intents.append("particles"))
-    adapter = Presentation(runtime, [("particles", "生成粒子", "Particles", action)])
+    adapter = Presentation(
+        runtime,
+        [("particles", "生成粒子", "Particles", action)],
+        investigation_actions=[
+            ("new", "新建调查…", "New investigation…", lambda: intents.append("new")),
+        ],
+    )
     adapter.apply("zh", "light")
     app.processEvents()
     context_actions = runtime._json_editor["context_actions"]
@@ -1258,7 +1460,21 @@ def test_translated_native_menus_keep_field_paths_and_trigger_original_actions(e
     assert context_actions["add"].text() == "添加"
     assert settings_actions["expand"].text() == "展开"
     assert settings_actions["reload"].text() == "重新载入"
-    assert [a.text() for a in runtime.plotter.app_window.menuBar().actions()] == ["文件", "编辑", "视图", "仿真", "帮助"]
+    assert [a.text() for a in runtime.plotter.app_window.menuBar().actions()] == ["仿真", "调查", "帮助"]
+    menus = {
+        obj.objectName(): obj
+        for obj, _, _ in adapter.labels
+        if isinstance(obj, QtWidgets.QMenu)
+    }
+    assert menus["sphinxsim-menu-configuration"].title() == "配置"
+    assert menus["sphinxsim-menu-view"].title() == "视图"
+    assert menus["sphinxsim-menu-investigation"].title() == "调查"
+    investigation_action = menus["sphinxsim-menu-investigation"].actions()[0]
+    assert investigation_action.objectName() == "sphinxsim-action-new"
+    assert investigation_action.isEnabled()
+    investigation_action.trigger()
+    assert intents == ["new"]
+    intents.clear()
     assert not runtime._json_editor["is_dirty"]()
     item = next(item for item in adapter.items() if item.data(0, QtCore.Qt.ItemDataRole.UserRole) == "geometries.global_resolution.particle_spacing")
     assert item.text(0) == "粒子间距 [m]"
@@ -1268,6 +1484,11 @@ def test_translated_native_menus_keep_field_paths_and_trigger_original_actions(e
     QtTest.QTest.mouseClick(menu, QtCore.Qt.MouseButton.LeftButton, pos=menu.actionGeometry(action).center())
     assert intents == ["particles"]
     adapter.apply("en", "dark")
+    assert [a.text() for a in runtime.plotter.app_window.menuBar().actions()] == ["Simulation", "Investigation", "Help"]
+    assert menus["sphinxsim-menu-configuration"].title() == "Configuration"
+    assert menus["sphinxsim-menu-view"].title() == "View"
+    assert menus["sphinxsim-menu-investigation"].title() == "Investigation"
+    assert investigation_action.text() == "New investigation…"
     assert context_actions["add"].text() == "Add"
     assert settings_actions["expand"].text() == "Expand"
     assert settings_actions["reload"].text() == "Reload"
@@ -1398,6 +1619,9 @@ def test_native_visibility_controls_hide_regions_and_labels_and_preserve_refresh
             app.processEvents()
 
         key = "box:InspectionRegion"
+        toggle("axes:grid")
+        assert not visualizer._axes_actor.GetVisibility()
+        assert not visualizer._grid_actor.GetVisibility()
         toggle(key)
         actors = [actor for actor, keys in visualizer._visibility_actors if key in keys]
         assert len(actors) >= 2  # Region surface and its annotation disappear together.
@@ -1409,6 +1633,8 @@ def test_native_visibility_controls_hide_regions_and_labels_and_preserve_refresh
         camera = np.array(list(plotter.camera_position))
         assert runtime.show_or_update(config, resolved_config_path=path, with_particles=False, force=True) == 0
         refreshed = runtime._preview_visualizer
+        assert not refreshed._axes_actor.GetVisibility()
+        assert not refreshed._grid_actor.GetVisibility()
         for hidden in (key, "shape:Wall"):
             assert not any(actor.GetVisibility() for actor, keys in refreshed._visibility_actors if hidden in keys)
         np.testing.assert_allclose(list(plotter.camera_position), camera)

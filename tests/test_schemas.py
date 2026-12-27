@@ -10,6 +10,7 @@ from pydantic import ValidationError
 from sphinxsim.config.schemas import (
     DomainConfig, LogLevel, MultiPolygonEntryConfig, PrimitiveConfig,
     ReducedQuantityRecordingConfig, RelaxationBodyConfig, SimulationConfig,
+    ThermalContactConfig,
     TransformConfig, parse_angle_expression,
 )
 
@@ -24,6 +25,7 @@ def _submerged_cylinder_data():
     [
         ("pi", math.pi),
         ("pi/2", math.pi / 2),
+        ("pi  / 4.0", math.pi / 4),
         ("-pi/4", -math.pi / 4),
         ("3*pi/4", 3 * math.pi / 4),
         ("π/2", math.pi / 2),
@@ -63,6 +65,27 @@ def test_circle_primitive_rejects_invalid_fields(overrides):
         PrimitiveConfig.model_validate(data)
 
 
+def test_cylinder_primitive_requires_radius_half_height_and_transform():
+    data = {
+        "name": "C",
+        "type": "cylinder",
+        "radius": 1,
+        "half_height": 2,
+        "transform": {
+            "translation": [0, 0, 0],
+            "rotation_angle": 0,
+            "rotation_axis": [0, 0, 1],
+        },
+    }
+    primitive = PrimitiveConfig.model_validate(data)
+    assert primitive.half_height == 2
+
+    for field in ("radius", "half_height", "transform"):
+        invalid_data = {**data, field: None}
+        with pytest.raises(ValidationError, match="cylinder primitive requires"):
+            PrimitiveConfig.model_validate(invalid_data)
+
+
 def test_circle_reference_and_inline_fields_are_mutually_exclusive():
     with pytest.raises(ValidationError, match="either primitive or inline"):
         MultiPolygonEntryConfig(
@@ -83,9 +106,9 @@ def test_circle_primitive_reference_must_exist_and_match_type(reference):
 def test_circle_primitive_is_not_supported_in_3d():
     path = Path(__file__).parent / "test_simulation/test_3d_simulation/cases/dambreak/config.json"
     data = json.loads(path.read_text())
-    data["geometries"]["primitives"] = [
+    data["geometries"]["primitives"].append(
         {"name": "C", "type": "circle", "center": [0, 0], "radius": 1, "resolution": 32}
-    ]
+    )
     with pytest.raises(ValidationError, match="dimensionality"):
         SimulationConfig.model_validate(data)
 
@@ -766,6 +789,7 @@ class TestSimulationConfig:
         assert len(cfg.geometries.system_domain.lower_bound) == 3
         assert all(shape.type.value != "multipolygon" for shape in cfg.geometries.shapes)
         assert any(shape.type.value == "cylinder" for shape in cfg.geometries.shapes)
+        assert any(primitive.type == "cylinder" for primitive in cfg.geometries.primitives)
 
     def test_2d_config_rejects_cylinder_shape(self):
         data = _make_minimal_fluid_config().model_dump(mode="json", exclude_none=True)
@@ -783,6 +807,24 @@ class TestSimulationConfig:
         )
 
         with pytest.raises(ValidationError, match="cylinder shapes are 3D-only"):
+            SimulationConfig.model_validate(data)
+
+    def test_2d_config_rejects_cylinder_primitive(self):
+        data = _make_minimal_fluid_config().model_dump(mode="json", exclude_none=True)
+        data["geometries"]["primitives"] = [
+            {
+                "name": "EmitterCylinder",
+                "type": "cylinder",
+                "radius": 0.05,
+                "half_height": 0.025,
+                "transform": {
+                    "translation": [0.5, 1.5],
+                    "rotation_angle": 0.0,
+                },
+            }
+        ]
+
+        with pytest.raises(ValidationError, match="cylinder primitives are 3D-only"):
             SimulationConfig.model_validate(data)
 
     def test_3d_repose_angle_fixture_uses_plastic_continuum(self):
@@ -926,6 +968,55 @@ class TestSimulationConfig:
                 ]
             )
 
+    def test_observer_can_observe_solid_body(self):
+        cfg = _make_minimal_fluid_config(
+            observers=[
+                {
+                    "name": "SolidProxy",
+                    "observed_body": "WallBoundary",
+                    "type": "Proxy",
+                    "variable": {"vector_type": "Velocity"},
+                }
+            ]
+        )
+
+        assert cfg.observers[0].observed_body == "WallBoundary"
+
+    @pytest.mark.parametrize("observer_type", ["Eulerian", "Lagrangian", "Proxy"])
+    def test_observer_type_accepts_supported_values(self, observer_type):
+        cfg = _make_minimal_fluid_config(
+            observers=[
+                {
+                    "name": "Obs",
+                    "observed_body": "WaterBody",
+                    "type": observer_type,
+                    "variable": {"real_type": "Pressure"},
+                    "positions": [[0.1, 0.2]],
+                }
+            ]
+        )
+
+        assert cfg.observers[0].type == observer_type
+
+    def test_observer_type_defaults_to_eulerian(self):
+        cfg = _make_minimal_fluid_config()
+
+        assert cfg.observers[0].type == "Eulerian"
+
+    def test_observer_rejects_unsupported_type(self):
+        with pytest.raises(ValidationError, match="Input should be"):
+            _make_minimal_fluid_config(
+                observers=[
+                    {
+                        "name": "Obs",
+                        "observed_body": "WaterBody",
+                        "type": "Unknown",
+                        "variable": {"real_type": "Pressure"},
+                        "positions": [[0.1, 0.2]],
+                    }
+                ]
+            )
+
     def test_boundary_condition_requires_existing_oriented_box(self):
         with pytest.raises(ValidationError, match="oriented_box"):
             _make_minimal_fluid_config(
@@ -1052,7 +1143,7 @@ class TestSimulationConfig:
 
         cfg = SimulationConfig.model_validate(data)
 
-        assert cfg.particle_generation.bodies[0].cylinder_shape_inserts == ["EmitterCylinder"]
+        assert cfg.particle_generation.bodies[0].cylinder_shape_inserts == ["CylinderInsert"]
 
     def test_particle_generation_cylinder_shape_inserts_reject_unknown_shape(self):
         data_path = Path("tests/test_simulation/test_3d_simulation/cases/dambreak/config.json")
@@ -1725,8 +1816,9 @@ class TestSimulationConfig:
         assert thermal.thermal_conductivity > 0.0
         assert thermal.volumetric_heat_capacity == pytest.approx(expected_heat_capacity)
         assert thermal.volumetric_heat_capacity > 0.0
-        assert cfg.solid_bodies[0].material.thermal_properties is not None
-        assert cfg.solid_bodies[0].material.thermal_properties.thermal_boundary.value == "Dirichlet"
+        assert len(thermal.contact_body) == 1
+        assert thermal.contact_body[0].body_name == "WallBoundary"
+        assert thermal.contact_body[0].thermal_boundary.value == "Dirichlet"
         assert len(cfg.initial_conditions) == 2
         assert cfg.initial_conditions[0].body_name == "WallBoundary"
         assert cfg.initial_conditions[0].assignments[0].variable.real_type == "Temperature"
@@ -1839,7 +1931,7 @@ class TestSimulationConfig:
         assert thermal.volumetric_heat_capacity == pytest.approx(4181.3)
 
     def test_fluid_material_rejects_incomplete_thermal_properties(self):
-        with pytest.raises(ValidationError, match="thermal_properties requires"):
+        with pytest.raises(ValidationError, match="volumetric_heat_capacity"):
             _make_minimal_fluid_config(
                 fluid_bodies=[
                     {
@@ -1855,24 +1947,40 @@ class TestSimulationConfig:
                 ]
             )
 
-    def test_solid_material_accepts_thermal_boundary_mode(self):
-        cfg = _make_minimal_fluid_config(
-            solid_bodies=[
-                {
-                    "name": "WallBoundary",
-                    "material": {
-                        "type": "rigid_body",
-                        "thermal_properties": {
-                            "thermal_boundary": "Dirichlet",
-                        },
-                    },
-                }
-            ]
-        )
-        thermal = cfg.solid_bodies[0].material.thermal_properties
-        assert thermal is not None
-        assert thermal.thermal_boundary is not None
-        assert thermal.thermal_boundary.value == "Dirichlet"
+    @pytest.mark.parametrize(
+        ("contact", "expected_value"),
+        [
+            ({"thermal_boundary": "Neumann", "thermal_flux": 2.5}, 2.5),
+            ({"thermal_boundary": "Robin", "thermal_conductivity": 0.01}, 0.01),
+        ],
+    )
+    def test_thermal_contact_accepts_boundary_specific_parameter(self, contact, expected_value):
+        config = ThermalContactConfig.model_validate({"body_name": "WallBoundary", **contact})
+        parameter_name = "thermal_flux" if "thermal_flux" in contact else "thermal_conductivity"
+        assert getattr(config, parameter_name) == pytest.approx(expected_value)
+
+    @pytest.mark.parametrize(
+        ("contact", "error"),
+        [
+            ({"thermal_boundary": "Neumann"}, "requires thermal_flux"),
+            ({"thermal_boundary": "Robin"}, "requires thermal_conductivity"),
+            (
+                {"thermal_boundary": "Dirichlet", "thermal_flux": 1.0},
+                "only supported for Neumann",
+            ),
+            (
+                {"thermal_boundary": "Neumann", "thermal_flux": 1.0, "thermal_conductivity": 1.0},
+                "only supported for Robin",
+            ),
+            (
+                {"thermal_boundary": "Robin", "heat_transfer_coefficient": 1.0},
+                "Extra inputs are not permitted",
+            ),
+        ],
+    )
+    def test_thermal_contact_rejects_invalid_boundary_parameters(self, contact, error):
+        with pytest.raises(ValidationError, match=error):
+            ThermalContactConfig.model_validate({"body_name": "WallBoundary", **contact})
 
     def test_characteristic_dimensions_support_new_base_units(self):
         cfg = _make_minimal_fluid_config(

@@ -35,7 +35,6 @@ void ContinuumSimulationBuilder::buildSimulation(SPHSimulation &sim, const json 
     // update body relations, are defined first.
     //----------------------------------------------------------------------
     auto &main_methods = sph_solver.getMainMethodContainer();
-    RecordingBuilder::createBodyStatesRecording(sph_system, main_methods);
     buildUpdateConfiguration(sim, main_methods, config);
 
     auto &continuum_advection_step_setup = ContinuumDynamicsBuilder::addAdvectionStepSetup(sim, main_methods);
@@ -61,7 +60,7 @@ void ContinuumSimulationBuilder::buildSimulation(SPHSimulation &sim, const json 
     // Constraints carried at last due to possible third-party dependencies.
     //----------------------------------------------------------------------
     ContinuumDynamicsBuilder::buildConstraintsIfPresent(sim, main_methods);
-    SolidDynamicsBuilder::buildSimbodyConstraitsIfPresent(sim, main_methods);
+    SolidDynamicsBuilder::buildSimbodyConstraintsIfPresent(sim, main_methods);
     ConstraintBuilder::buildExtraConstraintsIfPresent(sim, main_methods, config);
     buildExternalForceIfPresent(sim, main_methods, config);
     RecordingBuilder::buildObservationIfPresent(sim, main_methods, config);
@@ -69,9 +68,9 @@ void ContinuumSimulationBuilder::buildSimulation(SPHSimulation &sim, const json 
     // Finalize state recording for visualization the simulation results,
     // including extra state variables and applying scaling
     //----------------------------------------------------------------------
-    RecordingBuilder::finalizeBodyStatesRecording(sph_system, config_manager, config);
+    auto &body_state_recorder = RecordingBuilder::buildBodyStatesRecording(
+        sph_system, main_methods, config_manager, config);
     RecordingBuilder::buildReducedQuantityRecordingIfPresent(sim, main_methods, config);
-    auto &body_state_recorder = RecordingBuilder::getBodyStatesRecording(sph_system);
     //----------------------------------------------------------------------
     //	Define time-integration method, screen out uput and observation sample rate.
     //----------------------------------------------------------------------
@@ -82,6 +81,7 @@ void ContinuumSimulationBuilder::buildSimulation(SPHSimulation &sim, const json 
     auto &advection_step = time_stepper.addTriggerByInterval();
     auto &state_recording_trigger = time_stepper.addTriggerByInterval(solver_common_config.output_interval_);
     time_stepper.setScreeningInterval(solver_common_config.screen_interval_);
+    time_stepper.setObservationInterval(solver_common_config.observation_interval_);
     //----------------------------------------------------------------------
     //	Define Preparation or initialization step for the time integration loop.
     //----------------------------------------------------------------------
@@ -155,6 +155,11 @@ void ContinuumSimulationBuilder::buildSimulation(SPHSimulation &sim, const json 
                 continuum_update_particle_position.exec();
                 simulation_pipeline.run_hooks(SimulationHookPoint::PositionConstraint);
                 time_stepper.incrementIterationStep();
+
+                if (time_stepper.isObservationStep())
+                {
+                    simulation_pipeline.run_hooks(SimulationHookPoint::Observation);
+                }
 
                 if (state_recording_trigger())
                 {

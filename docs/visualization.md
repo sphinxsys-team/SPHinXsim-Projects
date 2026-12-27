@@ -45,6 +45,17 @@ sphinxsim preview path/to/config.json --screenshot preview.png
 | Generated / solver particles | Points (optional sphere splats) | Per-body color or active field colormap |
 
 Each shape and oriented box displays an annotation summarizing its material parameters, boundary condition type/speed/pressure, or constraints, and a gravity indicator appears in the lower-left corner when `gravity` is configured.
+The preview coordinate grid labels each axis with an SI length unit chosen for the scene bounds (for example, **mm** for millimetre-scale geometry). Tick values are scaled to that unit and formatted to two significant digits, keeping small coordinate values visible without exposing floating-point noise.
+
+Preview checks the AABBs of each pair of configured bodies, ignoring pairs
+where one box fully contains the other. For other intersecting boxes, it reports
+a warning when the largest shared-axis extent is at most one global particle
+spacing, or an error when it is larger. The diagnostic appears in the preview
+status bar and on CLI stderr; it does not prevent the preview from opening.
+This is a bounding-box check, so overlapping boxes can be reported even when
+the actual body geometries do not intersect. When spacing is derived from a
+characteristic length or first-shape particle count, the configured
+length/count values are used.
 
 In the Qt-backed shell Preview, desktop session, and Workbench:
 
@@ -108,13 +119,13 @@ contract; it does not become newly certified by the absence of a reference flag.
 
 In the persistent Qt preview, right-click an empty area of the view to open the
 **Visibility** context menu. It has an individual toggle for each body,
-auxiliary shape and oriented box. Hiding an item also hides its associated
-in-scene annotations. Construction-only inputs are initially hidden when a
-final body uses them; they remain available in the menu. Plain PyVista windows
-provide per-item checkboxes instead. Screenshot mode does not add these
-interactive controls. The legend names each fluid, solid, and continuum body
-in category order, preserving each category's configuration order; body colors
-still follow their existing visual categories. Particle-mode entries use the
+auxiliary shape and oriented box, plus an **Axes and grid** toggle. Hiding an
+item also hides its associated in-scene annotations. Construction-only inputs
+are initially hidden when a final body uses them; they remain available in the
+menu. Plain PyVista windows provide per-item checkboxes instead. Screenshot
+mode does not add these interactive controls. The legend names each fluid,
+solid, and continuum body in category order, preserving each category's
+configuration order; body colors still follow their existing visual categories. Particle-mode entries use the
 same body order for the bodies with generated particles. When particle
 snapshots are displayed, geometry surfaces start hidden but remain available in
 the menu to turn on individually. Right-click a body entry to toggle its
@@ -192,7 +203,9 @@ sphinxsim> plot                       # opens recorded .dat series beside the sp
 * The replay toolbar appears during automatic relaxation playback and after an animated run. Its **Simulation / Particle relaxation** selector switches between available saved sequences, pauses playback, and displays the first step. Unavailable sequences are disabled; simulation replay requires a finished run. Use the play/pause, step, slider, and loop controls for either sequence. The shell replay commands select and play their respective sequences as before.
 * Both sequences use the shared output directory, which may contain older matching snapshots. The mode selector does not isolate snapshots from a particular run.
 * `continue-to-run` always renders each body's latest complete VTP file (skipping intermediate backlog frames and retrying incomplete writes on the next 75 ms tick).
-* `plot [--output-dir DIR]` opens completed observer and reduced-quantity `.dat` recordings in a **Time Series** tab that fills the main preview area. Switch to **3D Preview** to return to geometry and particles. The JSON editor dock is hidden while using these full-view tabs; restore it from **View → Simulation Properties**. The command defaults to the current shell run's output directory; if no preview window is open, it creates the Qt preview host. This command does not tail files while a simulation runs.
+* `plot [--output-dir DIR]` opens completed observer and reduced-quantity `.dat` recordings in a **Time Series** tab that fills the main preview area. Switch to **3D Preview** to return to geometry and particles. The JSON editor dock is hidden while using these full-view tabs; restore it from **Simulation → View → Properties**. The command defaults to the current shell run's output directory; if no preview window is open, it creates the Qt preview host. This command does not tail files while a simulation runs.
+* In **Investigation → Manage runs**, enable **Overlay matching variables on shared axes** before choosing **Time series** to plot each same-named variable from selected runs together. Curves retain their own time samples; without the option, files remain in separate plots.
+* The preview workspace has **Simulation**, **Investigation**, and **Help** top-level menus. Use **Simulation → Project** to load a project/configuration; Preview, Run Simulation, Render, configuration, and view actions are grouped in the **Simulation** menu. Investigation actions are available when the workspace is launched from `sphinxsim shell` with a loaded configuration.
 * The shell preview window creates its tab host before displaying the VTK viewport. The 3D view stays mounted while time-series tabs are added, so switching views does not replace the active render window.
 * In **Time Series**, Matplotlib's navigation toolbar occupies the top toolbar position used by the camera controls; the camera-position and replay toolbars are hidden. Returning to **3D Preview** restores the previous camera/replay toolbar visibility.
 * The full tab-header strip, including unused space to the right of the tabs, uses the dark preview background.

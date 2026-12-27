@@ -163,25 +163,25 @@ void FluidDynamicsBuilder::addBoundaryCondition(
         if (type == "wall_bounding")
         {
             auto &sph_system = sim.getSPHSystem();
-            auto &wall_boundings = main_methods.addParticleDynamicsGroup();
+            auto &bounding = main_methods.addParticleDynamicsGroup();
             auto &solid_bodies_config = config_manager.getEntity<SPHBodiesConfig>("SolidBodiesConfig");
             for (const auto &sb_tgt : solid_bodies_config)
             {
                 std::string relation_name = fluid_body.Name() + sb_tgt->name_;
                 auto &contact_relation = sph_system.getRelationByName<
                     Contact<Relation<FluidBody, SolidBody>>>(relation_name);
-                wall_boundings.add(&main_methods.template addInteractionDynamicsOneLevel<
-                                    BoundingFromWallCK>(contact_relation));
+                bounding.add(&main_methods.template addInteractionDynamicsOneLevel<
+                              BoundingFromWallCK>(contact_relation));
             }
 
-            if (!wall_boundings.hasDynamics())
+            if (!bounding.hasDynamics())
             {
                 return;
             }
 
             simulation_pipeline.insert_hook(
                 SimulationHookPoint::PositionConstraint, [&]()
-                { wall_boundings.exec(); });
+                { bounding.exec(); });
 
             return;
         }
@@ -196,6 +196,8 @@ void FluidDynamicsBuilder::addBoundaryCondition(
     if (type == "emitter")
     { // must be oriented box for emitter
         auto &emitter = fluid_body.addBodyPart<OrientedBoxByParticle>(oriented_box);
+        auto &emitter_config = *config_manager.emplaceEntity<EmitterConfig>(
+            "EmitterConfig" + oriented_box_name);
         auto &inflow_condition = main_methods.addParticleDynamicsGroup();
         inflow_condition.add(&main_methods.template addStateDynamics<
                               EmitterInflowConditionCK, ConstantInflowSpeed>(
@@ -207,11 +209,10 @@ void FluidDynamicsBuilder::addBoundaryCondition(
         auto &injection = main_methods.template addStateDynamics<
             EmitterInflowInjectionCK>(emitter);
 
-        fluid_solver_config.emitter_on_ = true; // enable emitter
         if (config.contains("on_schedule"))
         {
             SimulationBuilder::parseScheduledEvents(
-                sim, config.at("on_schedule"), fluid_solver_config.emitter_on_);
+                sim, config.at("on_schedule"), emitter_config.emitter_on_);
         }
 
         assignSupplementaryConditions(
@@ -219,12 +220,12 @@ void FluidDynamicsBuilder::addBoundaryCondition(
 
         initialization_pipeline.insert_hook(
             InitializationHookPoint::InitialCondition, [&]()
-            { if(fluid_solver_config.emitter_on_)
+            { if(emitter_config.emitter_on_)
                   inflow_condition.exec(); });
 
         simulation_pipeline.insert_hook(
             SimulationHookPoint::BoundaryCondition, [&]()
-            { if(fluid_solver_config.emitter_on_)
+            { if(emitter_config.emitter_on_)
                   inflow_condition.exec(); });
 
         initialization_pipeline.insert_hook(
@@ -237,12 +238,12 @@ void FluidDynamicsBuilder::addBoundaryCondition(
 
         simulation_pipeline.insert_hook(
             SimulationHookPoint::PositionConstraint, [&]()
-            { if(!fluid_solver_config.emitter_on_)
+            { if(!emitter_config.emitter_on_)
                     fix_constraint.exec(); });
 
         simulation_pipeline.insert_hook(
             SimulationHookPoint::ParticleCreation, [&]()
-            { if(fluid_solver_config.emitter_on_)
+            { if(emitter_config.emitter_on_)
                 injection.exec(); });
 
         return;
@@ -420,34 +421,59 @@ AbstractBidirectionalBoundary &FluidDynamicsBuilder::createBiDirectionBoundary(
 class ParabolicInflowVelocityPrescribed
     : public VelocityPrescribed<WeaklyCompressibleFluid>
 {
+    using BaseCondition = VelocityPrescribed<WeaklyCompressibleFluid>;
+
   public:
     ParabolicInflowVelocityPrescribed(
+        BaseParticles *particles,
         Real channel_height, Real max_speed, Real startup_time, Real relaxation_rate)
-        : channel_height_(channel_height),
+        : BaseCondition(particles),
+          channel_height_(channel_height),
           max_speed_(max_speed),
           startup_time_(startup_time),
           relaxation_rate_(relaxation_rate)
     {
     }
 
-    Real getAxisVelocity(
-        const Vecd &input_position,
-        const Real &input_axis_velocity,
-        Real time)
+    class ComputingKernel : public BaseCondition::ComputingKernel
     {
-        Real y = input_position[1];
-        Real eta = 2.0 * y / channel_height_;
+      public:
+        template <class ExecutionPolicy>
+        ComputingKernel(const ExecutionPolicy &ex_policy,
+                        ParabolicInflowVelocityPrescribed &encloser)
+            : BaseCondition::ComputingKernel(ex_policy, encloser),
+              channel_height_(encloser.channel_height_),
+              max_speed_(encloser.max_speed_),
+              startup_time_(encloser.startup_time_),
+              relaxation_rate_(encloser.relaxation_rate_)
+        {
+        }
 
-        Real steady_velocity = max_speed_ * (1.0 - eta * eta);
-        Real startup_factor =
-            1.0 - math::exp(-time / startup_time_);
+        Real getAxisVelocity(
+            const Vecd &input_position,
+            const Real &input_axis_velocity,
+            Real time)
+        {
+            Real y = input_position[1];
+            Real eta = 2.0 * y / channel_height_;
 
-        Real target_velocity = steady_velocity * startup_factor;
-        if (relaxation_rate_ == 1.0)
-            return target_velocity;
-        return input_axis_velocity +
-               relaxation_rate_ * (target_velocity - input_axis_velocity);
-    }
+            Real steady_velocity = max_speed_ * (1.0 - eta * eta);
+            Real startup_factor =
+                1.0 - math::exp(-time / startup_time_);
+
+            Real target_velocity = steady_velocity * startup_factor;
+            if (relaxation_rate_ == 1.0)
+                return target_velocity;
+            return input_axis_velocity +
+                   relaxation_rate_ * (target_velocity - input_axis_velocity);
+        }
+
+      private:
+        Real channel_height_;
+        Real max_speed_;
+        Real startup_time_;
+        Real relaxation_rate_;
+    };
 
   private:
     Real channel_height_;

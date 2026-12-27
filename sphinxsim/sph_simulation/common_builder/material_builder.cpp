@@ -6,6 +6,7 @@
 #include "fluid_dynamics_builder.h"
 #include "general_continuum.h"
 #include "sphinxsys_entity.h"
+#include "thermal_dynamics_builder.h"
 #include "viscosity.h"
 #include "weakly_compressible_fluid.h"
 
@@ -128,7 +129,7 @@ void MaterialBuilder::addMatterMaterial(
             density, youngs_modulus, poisson_ratio);
         config_manager.addEntity(sph_body.Name() + "NeoHookeanSolid", &material);
         return;
-    }    
+    }
 
     if (type == "j2_plasticity")
     {
@@ -227,7 +228,8 @@ void MaterialBuilder::addOtherMaterialProperties(
 
     if (config.contains("thermal_properties"))
     {
-        addThermalProperties(config_manager, sph_body, config.at("thermal_properties"));
+        ThermalDynamicsBuilder::addThermalProperties(
+            config_manager, sph_body, config.at("thermal_properties"));
     }
 }
 //=================================================================================================//
@@ -247,42 +249,6 @@ void MaterialBuilder::addViscosity(EntityManager &config_manager, SPHBody &sph_b
     }
     auto &viscosity = sph_body.addMaterialProperty<Viscosity>(mu_ref);
     config_manager.addEntity(sph_body.Name() + "Viscosity", &viscosity);
-}
-//=================================================================================================//
-void MaterialBuilder::addThermalProperties(
-    EntityManager &config_manager, SPHBody &sph_body, const json &config)
-{
-    auto &scaling_config = config_manager.getEntity<ScalingConfig>("ScalingConfig");
-    if (!config.contains("thermal_boundary"))
-    {
-        auto &sph_body_config = config_manager.getEntity<SPHBodyConfig>(sph_body.Name());
-        sph_body_config.setHasDynamics();
-
-        Real d_coeff_ref = scaling_config.jsonToReal(
-            config.at("thermal_conductivity"), "ThermalConductivity");
-        Real cv = scaling_config.jsonToReal(
-            config.at("volumetric_heat_capacity"), "VolumetricHeatCapacity");
-
-        auto &diffusion = sph_body.addMaterialProperty<IsotropicDiffusion>(
-            "Temperature", "Temperature", d_coeff_ref, cv);
-        config_manager.addEntity(sph_body.Name() + "ThermalDiffusion", &diffusion);
-        return;
-    }
-    else
-    {
-        ThermalBoundaryConfig boundary_config = parseThermalBoundaryConfig(config.at("thermal_boundary"));
-        config_manager.emplaceEntity<ThermalBoundaryConfig>(sph_body.Name(), boundary_config);
-        return;
-    }
-    throw std::runtime_error(
-        "MaterialBuilder::addThermalProperties: unsupported thermal property configuration.");
-}
-//=================================================================================================//
-ThermalBoundaryConfig MaterialBuilder::parseThermalBoundaryConfig(const json &config)
-{
-    ThermalBoundaryConfig thermal_boundary_config;
-    thermal_boundary_config.boundary_type = config.get<std::string>();
-    return thermal_boundary_config;
 }
 //=================================================================================================//
 Real MaterialBuilder::getWeaklyCompressibleSoundSpeed(EntityManager &config_manager)

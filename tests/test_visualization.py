@@ -280,6 +280,16 @@ def test_particle_sphere_splat_radius_uses_solid_body_refinement(fluid_config):
     )
 
 
+def test_heat_transfer_sphere_splats_use_shared_characteristic_resolution(heat_config):
+    from sphinxsim.visualization.particle_visibility import _sphere_splat_radius
+
+    fluid_radius = _sphere_splat_radius(SimpleNamespace(), heat_config, "WaterBody")
+    wall_radius = _sphere_splat_radius(SimpleNamespace(), heat_config, "WallBoundary")
+
+    assert fluid_radius == pytest.approx(0.008)
+    assert wall_radius == pytest.approx(fluid_radius)
+
+
 def test_particle_clipping_is_independent_and_survives_actor_replacement(fluid_config):
     pv = pytest.importorskip("pyvista")
     np = pytest.importorskip("numpy")
@@ -1340,6 +1350,233 @@ class TestSpatialDimensionInference:
 
 
 class TestPreviewViewMode:
+    def test_body_overlap_check_warns_at_or_below_particle_spacing(
+        self, fluid_config, tmp_path
+    ):
+        from sphinxsim.visualization.preview import ConfigVisualizer
+
+        visualizer = ConfigVisualizer(fluid_config, tmp_path, off_screen=True)
+
+        diagnostics = visualizer._find_body_overlaps(
+            {
+                "WaterBody": (0.0, 1.0, 0.0, 1.0, 0.0, 0.0),
+                "WallBoundary": (0.96, 1.96, 0.96, 1.96, 0.0, 0.0),
+            }
+        )
+
+        assert diagnostics == [
+            {
+                "body_a": "WaterBody",
+                "body_b": "WallBoundary",
+                "overlap": pytest.approx(0.04),
+                "spacing": 0.05,
+                "severity": "warning",
+            }
+        ]
+
+    def test_body_overlap_check_errors_above_particle_spacing(
+        self, fluid_config, tmp_path
+    ):
+        from sphinxsim.visualization.preview import ConfigVisualizer
+
+        visualizer = ConfigVisualizer(fluid_config, tmp_path, off_screen=True)
+
+        diagnostics = visualizer._find_body_overlaps(
+            {
+                "WaterBody": (0.0, 1.0, 0.0, 1.0, 0.0, 0.0),
+                "WallBoundary": (0.94, 1.94, 0.94, 1.94, 0.0, 0.0),
+            }
+        )
+
+        assert diagnostics[0]["severity"] == "error"
+        assert diagnostics[0]["overlap"] == pytest.approx(0.06)
+
+    def test_body_overlap_check_ignores_touching_boxes_and_2d_z(
+        self, fluid_config, tmp_path
+    ):
+        from sphinxsim.visualization.preview import ConfigVisualizer
+
+        visualizer = ConfigVisualizer(fluid_config, tmp_path, off_screen=True)
+
+        diagnostics = visualizer._find_body_overlaps(
+            {
+                "WaterBody": (0.0, 1.0, 0.0, 1.0, -0.5, 0.5),
+                "WallBoundary": (1.0, 2.0, 0.0, 1.0, -0.5, 0.5),
+            }
+        )
+
+        assert diagnostics == []
+
+    def test_body_overlap_check_ignores_contained_boxes(
+        self, fluid_config, tmp_path
+    ):
+        from sphinxsim.visualization.preview import ConfigVisualizer
+
+        visualizer = ConfigVisualizer(fluid_config, tmp_path, off_screen=True)
+
+        diagnostics = visualizer._find_body_overlaps(
+            {
+                "WaterBody": (0.0, 2.0, 0.0, 1.0, 0.0, 0.0),
+                "WallBoundary": (-0.1, 5.466, -0.1, 5.466, 0.0, 0.0),
+            }
+        )
+
+        assert diagnostics == []
+
+    def test_body_overlap_check_derives_spacing_from_characteristic_length(
+        self, tmp_path
+    ):
+        from sphinxsim.visualization.preview import ConfigVisualizer
+
+        data = _minimal_fluid_config()
+        data["geometries"]["global_resolution"] = {
+            "characteristic_length_particles": 20
+        }
+        data["characteristic_dimensions"] = [
+            {"value": 2.0, "name": "Length", "hint": "test"}
+        ]
+        config = SimulationConfig(**data)
+        visualizer = ConfigVisualizer(config, tmp_path, off_screen=True)
+
+        assert visualizer._particle_spacing({}) == pytest.approx(0.1)
+
+    def test_body_overlap_check_derives_spacing_from_first_shape_size(
+        self, tmp_path
+    ):
+        from sphinxsim.visualization.preview import ConfigVisualizer
+
+        data = _minimal_fluid_config()
+        data["geometries"]["global_resolution"] = {"first_shape_size_particles": 20}
+        config = SimulationConfig(**data)
+        visualizer = ConfigVisualizer(config, tmp_path, off_screen=True)
+
+        assert visualizer._particle_spacing(
+            {"WaterBody": (0.0, 0.4, 0.0, 0.2, 0.0, 0.0)}
+        ) == pytest.approx(0.02)
+
+    def test_body_overlap_diagnostic_formats_status(self):
+        from sphinxsim.visualization.preview import format_body_overlap_diagnostics
+
+        message = format_body_overlap_diagnostics(
+            [
+                {
+                    "body_a": "Fluid",
+                    "body_b": "Wall",
+                    "overlap": 0.06,
+                    "spacing": 0.05,
+                    "severity": "error",
+                }
+            ]
+        )
+
+        assert "ERROR" in message
+        assert "Fluid / Wall" in message
+        assert "0.06" in message and "0.05" in message
+
+    def test_body_overlap_diagnostics_print_to_stderr_without_changing_result(
+        self, capsys
+    ):
+        from sphinxsim.visualization.preview import print_body_overlap_diagnostics
+
+        print_body_overlap_diagnostics(
+            [
+                {
+                    "body_a": "Fluid",
+                    "body_b": "Wall",
+                    "overlap": 0.06,
+                    "spacing": 0.05,
+                    "severity": "error",
+                },
+                {
+                    "body_a": "Fluid",
+                    "body_b": "Insert",
+                    "overlap": 0.02,
+                    "spacing": 0.05,
+                    "severity": "warning",
+                },
+            ]
+        )
+
+        output = capsys.readouterr()
+        assert "❌ ERROR: Fluid / Wall" in output.err
+        assert "⚠️ WARNING: Fluid / Insert" in output.err
+        assert output.out == ""
+
+    def test_preview_axes_scale_small_coordinates_and_add_length_unit(
+        self, fluid_config, tmp_path
+    ):
+        from sphinxsim.visualization.preview import ConfigVisualizer
+
+        visualizer = ConfigVisualizer(fluid_config, tmp_path, off_screen=True)
+        visualizer._scene_bounds = (-0.002, 0.002, -0.001, 0.001, -0.0005, 0.0005)
+        plotter = MagicMock()
+
+        visualizer._show_grid(plotter, (0.5, 0.5, 0.5))
+
+        kwargs = plotter.show_grid.call_args.kwargs
+        assert kwargs["xtitle"] == "X (mm)"
+        assert kwargs["ytitle"] == "Y (mm)"
+        assert kwargs["ztitle"] == "Z (mm)"
+        assert kwargs["axes_ranges"] == pytest.approx((-2, 2, -1, 1, -0.5, 0.5))
+        assert kwargs["fmt"] == "%.2g"
+
+    def test_preview_axes_keep_meter_scale_for_meter_sized_scene(
+        self, fluid_config, tmp_path
+    ):
+        from sphinxsim.visualization.preview import ConfigVisualizer
+
+        visualizer = ConfigVisualizer(fluid_config, tmp_path, off_screen=True)
+        visualizer._scene_bounds = (-0.5, 0.5, -0.25, 0.25, -0.1, 0.1)
+        plotter = MagicMock()
+
+        visualizer._show_grid(plotter, (0.5, 0.5, 0.5))
+
+        kwargs = plotter.show_grid.call_args.kwargs
+        assert kwargs["xtitle"] == "X (m)"
+        assert kwargs["axes_ranges"] == pytest.approx(visualizer._scene_bounds)
+        assert kwargs["fmt"] == "%.2g"
+
+    def test_preview_axes_use_screen_space_text(self, fluid_config, tmp_path):
+        from sphinxsim.visualization.preview import ConfigVisualizer
+
+        visualizer = ConfigVisualizer(fluid_config, tmp_path, off_screen=True)
+        plotter = MagicMock()
+
+        visualizer._show_grid(plotter, (0.5, 0.5, 0.5))
+
+        assert plotter.show_grid.call_args.kwargs["use_3d_text"] is False
+
+    def test_preview_axes_preserve_tick_format_for_dambreak_scale(
+        self, fluid_config, tmp_path
+    ):
+        from sphinxsim.visualization.preview import ConfigVisualizer
+
+        visualizer = ConfigVisualizer(fluid_config, tmp_path, off_screen=True)
+        visualizer._scene_bounds = (-0.099999999, 5.366, -0.1, 2.0, -0.1, 0.5)
+        plotter = MagicMock()
+
+        visualizer._show_grid(plotter, (0.5, 0.5, 0.5))
+
+        kwargs = plotter.show_grid.call_args.kwargs
+        assert kwargs["xtitle"] == "X (m)"
+        assert kwargs["axes_ranges"] == pytest.approx(visualizer._scene_bounds)
+        assert kwargs["fmt"] == "%.2g"
+
+    def test_axes_grid_visibility_controls_both_actors(self, fluid_config, tmp_path):
+        from sphinxsim.visualization.preview import ConfigVisualizer
+
+        visualizer = ConfigVisualizer(fluid_config, tmp_path, off_screen=True)
+        axes_actor = MagicMock()
+        grid_actor = MagicMock()
+        visualizer._axes_actor = axes_actor
+        visualizer._grid_actor = grid_actor
+
+        visualizer.set_visibility("axes:grid", False)
+
+        assert visualizer.visibility["axes:grid"] is False
+        axes_actor.SetVisibility.assert_called_with(False)
+        grid_actor.SetVisibility.assert_called_with(False)
+
     def test_2d_default_view_uses_orthographic_xy(self, fluid_config, tmp_path):
         from sphinxsim.visualization.preview import ConfigVisualizer
 
@@ -1723,11 +1960,13 @@ class TestPreviewGeneratedParticles:
             "WallBoundary",
         }
         assert viz._visibility_items == {
+            "axes:grid": "Axes and grid",
             "surface:WaterBody": "Body geometry: WaterBody",
             "surface:WallBoundary": "Body geometry: WallBoundary",
             "box:Inlet": "Region: Inlet",
         }
         assert visibility == {
+            "axes:grid": True,
             "shape:WaterBody": True,
             "shape:WallBoundary": True,
             "surface:WaterBody": False,
@@ -2026,7 +2265,15 @@ class TestCLIPreviewCommand:
                 "sphinxsim.visualization.preview.ConfigVisualizer",
                 return_value=fake_visualizer,
             ):
-                rc = main(["preview", str(cfg), "--with-particles"])
+                rc = main(
+                    [
+                        "preview",
+                        str(cfg),
+                        "--with-particles",
+                        "--trial-root",
+                        str(build_temp_path),
+                    ]
+                )
 
         assert rc == 0
         fake_visualizer.preview.assert_called_once_with(
@@ -2086,12 +2333,79 @@ class TestShellPreview:
         runtime = SimpleNamespace(
             plotter=object(),
             _using_background_plotter=True,
+            _shell_exit_requested=False,
             pump_ui_events=lambda: (pump_calls.append(True), input_can_return.set()),
         )
         with patch("builtins.input", side_effect=fake_input):
             assert cli_mod._read_shell_input("sphinxsim> ", runtime) == "exit"
 
         assert pump_calls
+
+    def test_shell_input_returns_when_workspace_requests_exit(self):
+        from sphinxsim import cli as cli_mod
+
+        input_started = threading.Event()
+        release_input = threading.Event()
+
+        def fake_input(_prompt):
+            input_started.set()
+            release_input.wait(timeout=5)
+            return "validate"
+
+        runtime = SimpleNamespace(
+            plotter=object(),
+            _using_background_plotter=True,
+            _shell_exit_requested=False,
+        )
+
+        def request_exit():
+            assert input_started.wait(timeout=2)
+            runtime._shell_exit_requested = True
+
+        runtime.pump_ui_events = request_exit
+        try:
+            with patch("builtins.input", side_effect=fake_input):
+                with pytest.raises(EOFError):
+                    cli_mod._read_shell_input("sphinxsim> ", runtime)
+        finally:
+            release_input.set()
+
+        with pytest.raises(EOFError):
+            cli_mod._read_shell_input("sphinxsim> ", runtime)
+
+    @pytest.mark.parametrize("needs_kill", [False, True])
+    @pytest.mark.parametrize("interactive", [False, True])
+    def test_workspace_exit_stops_foreground_simulation(
+        self, tmp_path, monkeypatch, needs_kill, interactive, interactive_stdin, capsys
+    ):
+        from sphinxsim import cli as cli_mod
+
+        monkeypatch.setattr(interactive_stdin, "isatty", lambda: interactive)
+        config_path = tmp_path / "config.json"
+        config_path.write_text(json.dumps(_minimal_fluid_config()), encoding="utf-8")
+        runtime = cli_mod._ShellPreviewRuntime()
+        runtime.plotter = object()
+        process = MagicMock()
+        process.poll.return_value = None
+        if needs_kill:
+            process.wait.side_effect = [subprocess.TimeoutExpired("run", 2), 0]
+        monkeypatch.setattr(cli_mod, "_ShellPreviewRuntime", lambda: runtime)
+        monkeypatch.setattr(runtime, "pump_ui_events", runtime._on_preview_window_closed)
+        with (
+            patch.object(runtime, "close") as close,
+            patch.object(runtime, "show_or_update", return_value=0) as show,
+            patch.object(cli_mod, "_read_shell_input", return_value="run") as read,
+            patch.object(cli_mod.subprocess, "Popen", return_value=process),
+        ):
+            assert main(["shell", str(config_path)]) == 0
+
+        assert show.call_count == int(interactive)
+        read.assert_called_once()
+        process.terminate.assert_called_once_with()
+        assert process.kill.call_count == int(needs_kill)
+        assert process.wait.call_count == 1 + int(needs_kill)
+        close.assert_called_once_with()
+        assert "Simulation interrupted" in capsys.readouterr().out
 
     def test_shell_preview_no_pyvista_prints_error(self, build_temp_path, capsys):
         _, rel = self._write_config(build_temp_path)
@@ -2682,11 +2996,19 @@ with patch.dict(sys.modules, {"qtpy": SimpleNamespace(QtCore=SimpleNamespace(QTi
             assert main(["shell"]) == 0
         assert initialize.call_count == 2
 
-    def test_shell_lifecycle_commands_do_not_discard_retained_simulation(self):
+    @pytest.mark.parametrize("interactive", [False, True])
+    def test_shell_lifecycle_commands_do_not_discard_retained_simulation(
+        self, monkeypatch, interactive
+    ):
         from sphinxsim import cli as cli_mod
 
+        monkeypatch.setattr(sys, "stdin", SimpleNamespace(isatty=lambda: interactive))
         calls = []
-        with patch.object(cli_mod._ShellPreviewRuntime, "initialize_simulation",
+        with patch.object(cli_mod, "_configure_shell_readline"), \
+             patch.object(cli_mod._ShellPreviewRuntime, "open_workspace"), \
+             patch.object(cli_mod._ShellPreviewRuntime, "close",
+                          side_effect=lambda: calls.append("close")), \
+             patch.object(cli_mod._ShellPreviewRuntime, "initialize_simulation",
                           side_effect=lambda: calls.append("initialize")), \
              patch.object(cli_mod._ShellPreviewRuntime, "continue_to_run",
                           side_effect=lambda *_: calls.append("run")), \
@@ -2694,7 +3016,7 @@ with patch.dict(sys.modules, {"qtpy": SimpleNamespace(QtCore=SimpleNamespace(QTi
                           side_effect=lambda: calls.append("discard")), \
              patch("builtins.input", side_effect=["initialize-simulation", "continue-to-run", "validate", "exit"]):
             assert main(["shell"]) == 0
-        assert calls == ["initialize", "run", "discard", "discard"]
+        assert calls == ["initialize", "run", "discard", "close"]
 
     def test_shell_animation_does_not_run_if_initialization_fails(self, build_temp_path):
         from sphinxsim import cli as cli_mod
@@ -3218,11 +3540,19 @@ with patch.dict(sys.modules, {"qtpy": SimpleNamespace(QtCore=SimpleNamespace(QTi
 
         replay.assert_called_once_with()
 
-    def test_shell_relaxation_replay_and_slash_form_preserve_simulation(self):
+    @pytest.mark.parametrize("interactive", [False, True])
+    def test_shell_relaxation_replay_and_slash_form_preserve_simulation(
+        self, monkeypatch, interactive
+    ):
         from sphinxsim import cli as cli_mod
 
+        monkeypatch.setattr(sys, "stdin", SimpleNamespace(isatty=lambda: interactive))
         calls = []
-        with patch.object(cli_mod._ShellPreviewRuntime, "replay_animation",
+        with patch.object(cli_mod, "_configure_shell_readline"), \
+             patch.object(cli_mod._ShellPreviewRuntime, "open_workspace"), \
+             patch.object(cli_mod._ShellPreviewRuntime, "close",
+                          side_effect=lambda: calls.append("close")), \
+             patch.object(cli_mod._ShellPreviewRuntime, "replay_animation",
                           side_effect=lambda **kwargs: calls.append(kwargs)), \
              patch.object(cli_mod._ShellPreviewRuntime, "initialize_simulation",
                           side_effect=lambda: calls.append("initialize")), \
@@ -3232,7 +3562,7 @@ with patch.dict(sys.modules, {"qtpy": SimpleNamespace(QtCore=SimpleNamespace(QTi
                  "replay --relaxation", "/replay --relaxation", "initialize-simulation", "exit"
              ]):
             assert main(["shell"]) == 0
-        assert calls == [{"relaxation": True}, {"relaxation": True}, "initialize", "discard"]
+        assert calls == [{"relaxation": True}, {"relaxation": True}, "initialize", "close"]
 
     def test_shell_continue_to_run_uses_fixed_refresh_interval(self):
         from sphinxsim import cli as cli_mod
@@ -3271,6 +3601,33 @@ with patch.dict(sys.modules, {"qtpy": SimpleNamespace(QtCore=SimpleNamespace(QTi
 
         assert rc == 0
         assert discard.call_count >= 2
+
+    @pytest.mark.parametrize("emits_close_signal", [False, True])
+    def test_shell_runtime_close_releases_pending_simulation(
+        self, tmp_path, emits_close_signal
+    ):
+        from sphinxsim import cli as cli_mod
+
+        runtime = cli_mod._ShellPreviewRuntime()
+        simulation = MagicMock()
+        simulation._is_subprocess_simulation = True
+        runtime._pending_simulation = simulation
+        runtime._pending_runtime_config_path = tmp_path / "runtime.json"
+        runtime._pending_runtime_config_path.write_text("{}", encoding="utf-8")
+        runtime._pending_initialized = True
+        plotter = MagicMock()
+        if emits_close_signal:
+            plotter.close.side_effect = runtime._on_preview_window_closed
+        runtime.plotter = plotter
+
+        runtime.close()
+
+        plotter.close.assert_called_once_with()
+        simulation.close.assert_called_once_with()
+        assert runtime._pending_simulation is None
+        assert runtime._pending_runtime_config_path is None
+        assert not runtime._pending_initialized
+        assert not (tmp_path / "runtime.json").exists()
 
     def test_shell_runtime_does_not_require_legacy_view_widgets(self, tmp_path, monkeypatch):
         from sphinxsim import cli as cli_mod
@@ -3730,6 +4087,7 @@ with patch.dict(sys.modules, {"qtpy": SimpleNamespace(QtCore=SimpleNamespace(QTi
             first_plotter.app_window.signal_close.emit()
             assert runtime.plotter is None
             assert runtime.last_signature is None
+            assert runtime._shell_exit_requested
 
             assert runtime.show_or_update(cfg, resolved_config_path=config_path, with_particles=False) == 0
 
@@ -4630,8 +4988,10 @@ class TestPreviewGravityArrow:
             call for call in plotter.label_calls
             if any("Emitter" in label for label in call["labels"])
         )
+        from sphinxsim.ui.theme import get_theme
+
         assert emitter["fill_shape"]
-        assert emitter["shape_color"] == "grey"
+        assert emitter["shape_color"] == get_theme().viewport_label_bg
         assert emitter["shape_opacity"] == 1.0
         observer = next(
             call for call in plotter.label_calls if call["labels"] == ["Observer 1"]
@@ -4645,6 +5005,7 @@ class TestPreviewGravityArrow:
 
         from sphinxsim.visualization.preview import ConfigVisualizer
         from sphinxsim.visualization.preview_runtime import _ShellPreviewRuntime
+        from sphinxsim.ui.theme import get_theme
 
         config_path = (
             Path(__file__).parent
@@ -4669,8 +5030,9 @@ class TestPreviewGravityArrow:
             )
             actor = entry["actor"]
             mapper = actor.GetMapper()
+            label_bg = get_theme().viewport_label_bg
             assert mapper.GetBackgroundOpacity() == pytest.approx(1.0)
-            assert mapper.GetBackgroundColor() == pytest.approx((0.5, 0.5, 0.5), abs=0.01)
+            assert mapper.GetBackgroundColor() == pytest.approx(label_bg, abs=0.01)
             assert _ShellPreviewRuntime._set_label_font_size(actor, 12)
 
             plotter.view_xy()
@@ -4680,8 +5042,11 @@ class TestPreviewGravityArrow:
             plotter.render()
             hidden = plotter.screenshot(return_img=True)
             changed = np.any(shown != hidden, axis=2)
-            grey = np.all((shown >= 120) & (shown <= 136), axis=2)
-            assert np.any(changed & grey)
+            label_color = np.rint(np.asarray(label_bg) * 255).astype(int)
+            label_background = np.all(
+                np.abs(shown.astype(int) - label_color) <= 8, axis=2
+            )
+            assert np.any(changed & label_background)
 
             actor.SetVisibility(True)
             plotter.render()
@@ -4898,7 +5263,7 @@ class TestOrientedBoxArrowGlyphs:
                 "half_size": [0.1, 0.05],
                 "transform": {
                     "translation": [1.0, 1.0],
-                    "rotation_angle": math.pi / 2.0,
+                    "rotation_angle": "pi  / 2.0",
                 },
             }
         ]
@@ -5274,6 +5639,40 @@ def test_time_series_refresh_keeps_figure_sized_to_preview_canvas(monkeypatch):
     window.close()
 
 
+def test_time_series_comparison_uses_and_restores_the_shared_full_size_tab(monkeypatch):
+    pytest.importorskip("qtpy")
+    pytest.importorskip("matplotlib")
+    monkeypatch.setenv("QT_QPA_PLATFORM", "offscreen")
+
+    from qtpy import QtWidgets
+    from sphinxsim.results import TimeSeriesFile
+    from sphinxsim.visualization.time_series import (
+        create_preview_tabs,
+        show_time_series_tab,
+    )
+
+    app = QtWidgets.QApplication.instance() or QtWidgets.QApplication([])
+    window = QtWidgets.QMainWindow()
+    tabs = create_preview_tabs(window)
+    tabs.addTab(QtWidgets.QWidget(), "3D Preview")
+    window.setCentralWidget(tabs)
+    comparison = TimeSeriesFile(
+        "run_001 / Observer.dat",
+        [0.0, 1.0],
+        [("Pressure", [1.0, 2.0])],
+    )
+    show_time_series_tab(
+        window,
+        [comparison],
+        tabs,
+        tab_title="Time Series Comparison",
+    )
+    assert tabs.tabText(1) == "Time Series Comparison"
+    show_time_series_tab(window, [comparison], tabs)
+    assert tabs.tabText(1) == "Time Series"
+    window.close()
+
+
 def test_shell_runtime_can_add_time_series_tab_without_activating_it(
     tmp_path, monkeypatch
 ):
@@ -5461,7 +5860,7 @@ class TestAnnotationSettingsContextHelpers:
                 "name": "RegionPrim",
                 "type": "box",
                 "half_size": [0.2, 0.1],
-                "transform": {"translation": [0.5, 0.25], "rotation_angle": 0.5},
+                "transform": {"translation": [0.5, 0.25], "rotation_angle": "pi  / 4.0"},
             }
         ]
         payload["geometries"]["oriented_boxes"] = [
@@ -5539,6 +5938,8 @@ class TestAnnotationSettingsContextHelpers:
         assert annotation_settings_rows(None, "gravity") is None
 
     def test_populate_plotter_registers_gravity_and_observer_pick_targets(self):
+        import gc
+
         from sphinxsim.config.schemas import SimulationConfig
         from sphinxsim.visualization.preview import ConfigVisualizer
 
@@ -5555,7 +5956,12 @@ class TestAnnotationSettingsContextHelpers:
         viz = ConfigVisualizer(config, Path("."))
 
         class _TrackingPlotter(_FakePlotter):
+            def __init__(self):
+                super().__init__()
+                self.actors = []
+
             def add_mesh(self, mesh, **kwargs):
+                gc.collect()
                 super().add_mesh(mesh, **kwargs)
                 actor = SimpleNamespace(
                     mesh=mesh,
@@ -5563,12 +5969,424 @@ class TestAnnotationSettingsContextHelpers:
                     SetVisibility=MagicMock(),
                 )
                 actor.GetAddressAsString = lambda _prefix: f"Addr={id(actor)}"
+                self.actors.append(actor)
                 return actor
 
         plotter = _TrackingPlotter()
         with patch.dict(sys.modules, {"pyvista": _FakePyVista}):
             viz._populate_plotter(plotter, vtp_dir=None)
 
-        pick_paths = set(viz.preview_pick_paths.values())
-        assert "gravity" in pick_paths
-        assert "observers.0" in pick_paths
+        actors = {actor.kwargs.get("label"): actor for actor in plotter.actors}
+        assert viz.preview_pick_paths[actors["Gravity"].GetAddressAsString("")] == "gravity"
+        assert viz.preview_pick_paths[actors["Observer: VelocityProbe"].GetAddressAsString("")] == "observers.0"
+
+
+def test_shell_workspace_installs_simulation_investigation_and_help_menus(monkeypatch, tmp_path):
+    pytest.importorskip("qtpy")
+    pytest.importorskip("pyvistaqt")
+    pytest.importorskip("pyvista")
+    monkeypatch.setenv("QT_QPA_PLATFORM", "offscreen")
+
+    from qtpy import QtWidgets
+    from sphinxsim.config.schemas import SimulationConfig
+    from sphinxsim.visualization.preview_runtime import _ShellPreviewRuntime
+
+    app = QtWidgets.QApplication.instance() or QtWidgets.QApplication([])
+    project_a = tmp_path / "project_a"
+    project_b = tmp_path / "project_b"
+    project_c = tmp_path / "project_c"
+    empty_dir = tmp_path / "empty_dir"
+    project_a.mkdir()
+    project_b.mkdir()
+    project_c.mkdir()
+    empty_dir.mkdir()
+
+    payload_a = _minimal_fluid_config()
+    payload_b = _minimal_fluid_config()
+    payload_b["solver_parameters"]["end_time"] = 2.5
+
+    cfg_a_path = project_a / "config.json"
+    cfg_a_path.write_text(json.dumps(payload_a, indent=2), encoding="utf-8")
+    cfg_b_path = project_b / "config.json"
+    cfg_b_path.write_text(json.dumps(payload_b, indent=2), encoding="utf-8")
+    (project_c / "metadata.json").write_text('{"note": "not a config"}', encoding="utf-8")
+    cfg_c_path = project_c / "case_c.json"
+    cfg_c_path.write_text(json.dumps(payload_b, indent=2), encoding="utf-8")
+
+    cfg_a = SimulationConfig(**payload_a)
+    runtime = _ShellPreviewRuntime()
+    investigation_actions: list[str] = []
+    runtime._shell_investigation_action_callback = investigation_actions.append
+    opened_paths: list[Path] = []
+    runtime._on_config_opened = opened_paths.append
+    monkeypatch.setattr(
+        "sphinxsim.visualization.preview.ConfigVisualizer._try_build_geometries",
+        lambda self, ndim, with_particles=False: None,
+    )
+    monkeypatch.setattr(
+        "sphinxsim.visualization.preview.ConfigVisualizer._ensure_shape_geometry_available",
+        lambda self, vtp_dir, allow_missing_geometry=False: None,
+    )
+    monkeypatch.setattr(
+        "sphinxsim.visualization.preview.ConfigVisualizer._populate_plotter",
+        lambda self, plotter, vtp_dir, latest_particle_vtps=None: None,
+    )
+
+    try:
+        assert (
+            runtime.show_or_update(
+                cfg_a, resolved_config_path=cfg_a_path, with_particles=False
+            )
+            == 0
+        )
+        app.processEvents()
+        window = runtime.plotter.app_window
+        assert window.windowTitle() == "SPHinXsim - Simulation Workspace"
+        status_text = window.statusBar().currentMessage()
+        assert "Configuration: config.json" in status_text
+        assert "Simulation: preview ready" in status_text
+        assert "No investigation selected" in status_text
+
+        top_menus = [action.text() for action in window.menuBar().actions()]
+        assert top_menus == ["Simulation", "Investigation", "Setting", "Help"]
+
+        simulation_menu = window.menuBar().actions()[0].menu()
+        assert simulation_menu is not None
+        simulation_actions = simulation_menu.actions()
+        assert simulation_actions[-1].text() == "Exit"
+        simulation_submenus = {
+            action.text(): action.menu()
+            for action in simulation_actions
+            if action.menu() is not None
+        }
+        assert {"Project", "Preview", "Run Simulation", "Render", "Configuration", "View"} <= set(simulation_submenus)
+        project_labels = [
+            action.text() for action in simulation_submenus["Project"].actions()
+        ]
+        assert project_labels == [
+            "Open Project Folder…",
+            "Open Configuration…",
+        ]
+        assert [
+            action.text() for action in simulation_submenus["Configuration"].actions()
+        ] == [
+            "Save Configuration",
+            "Reload Configuration",
+        ]
+        assert [
+            action.text() for action in simulation_submenus["View"].actions()
+        ] == ["Properties", "Fit Model", "Save Screenshot…"]
+        setting_menu = window.menuBar().actions()[2].menu()
+        assert setting_menu is not None
+        assert setting_menu.objectName() == "sphinxsim-menu-setting"
+        theme_menu = setting_menu.actions()[0].menu()
+        assert theme_menu is not None
+        assert [action.text() for action in theme_menu.actions()] == ["Dark", "Light"]
+        setting_labels = [
+            action.text() for action in setting_menu.actions() if not action.isSeparator()
+        ]
+        assert setting_labels == [
+            "Theme",
+            "Properties Panel",
+            "Reset Window Layout",
+            "Reset Settings to Defaults",
+        ]
+        from qtpy import QtCore
+        from sphinxsim.ui import theme as theme_mod
+
+        QtCore.QSettings.setPath(
+            QtCore.QSettings.Format.NativeFormat,
+            QtCore.QSettings.Scope.UserScope,
+            str(tmp_path / "settings"),
+        )
+        previous_theme = theme_mod.get_theme_name()
+        try:
+            theme_menu.actions()[1].trigger()  # Light
+            app.processEvents()
+            assert theme_mod.get_theme_name() == "light"
+            assert theme_mod.LIGHT_THEME.bg in window.styleSheet()
+            assert theme_menu.actions()[1].isChecked()
+            assert not theme_menu.actions()[0].isChecked()
+
+            setting_menu.findChild(
+                QtWidgets.QAction if hasattr(QtWidgets, "QAction") else type(setting_menu.actions()[0]),
+                "sphinxsim-action-setting-reset-defaults",
+            ).trigger()
+            app.processEvents()
+            assert theme_mod.get_theme_name() == "dark"
+            assert theme_mod.DARK_THEME.bg in window.styleSheet()
+            assert theme_menu.actions()[0].isChecked()
+        finally:
+            theme_mod.set_theme(previous_theme)
+        investigation_menu = window.menuBar().actions()[1].menu()
+        assert investigation_menu is not None
+        return_to_case = next(
+            action
+            for action in investigation_menu.actions()
+            if action.objectName() == "sphinxsim-action-investigation-return-to-case"
+        )
+        return_to_case.trigger()
+        assert investigation_actions == ["return-to-case"]
+        investigation_menu.actions()[0].trigger()
+        assert investigation_actions == ["return-to-case", "new"]
+        runtime.set_workspace_status(
+            "investigation", "Investigation: Hull sensitivity | 0 runs"
+        )
+        assert "Investigation: Hull sensitivity | 0 runs" in window.statusBar().currentMessage()
+        assert runtime._workspace_menu_actions["save"].isEnabled()
+        assert runtime._workspace_menu_actions["reload"].isEnabled()
+        assert runtime._workspace_menu_actions["screenshot"].isEnabled()
+        assert runtime._workspace_menu_actions["run"].isEnabled()
+
+        # Simulation-specific menus remain in the Simulation Properties dock.
+        assert window.findChild(QtWidgets.QToolButton, "sphinxsim-preview-menu-button") is not None
+        assert window.findChild(QtWidgets.QToolButton, "sphinxsim-simulation-menu-button") is not None
+        assert window.findChild(QtWidgets.QToolButton, "sphinxsim-render-menu-button") is not None
+
+        # Open Project Folder reads config.json in the selected folder.
+        monkeypatch.setattr(
+            QtWidgets.QFileDialog,
+            "getExistingDirectory",
+            staticmethod(lambda *_args, **_kwargs: str(project_b)),
+        )
+        assert runtime._open_project_folder_dialog() == 0
+        app.processEvents()
+        assert runtime._preview_path == cfg_b_path.resolve()
+        assert runtime._project_dir == project_b.resolve()
+        assert opened_paths == [cfg_b_path.resolve()]
+        assert runtime._json_editor["config_path"]().resolve() == cfg_b_path.resolve()
+        assert runtime._json_editor["payload"]()["solver_parameters"]["end_time"] == 2.5
+
+        # Folder with metadata.json + single valid config loads the valid config.
+        monkeypatch.setattr(
+            QtWidgets.QFileDialog,
+            "getExistingDirectory",
+            staticmethod(lambda *_args, **_kwargs: str(project_c)),
+        )
+        assert runtime._open_project_folder_dialog() == 0
+        assert runtime._preview_path == cfg_c_path.resolve()
+
+        # Folder without JSON files warns and leaves current configuration active.
+        warnings_seen: list[str] = []
+        monkeypatch.setattr(
+            QtWidgets.QMessageBox,
+            "warning",
+            staticmethod(lambda _parent, _title, text: warnings_seen.append(text)),
+        )
+        monkeypatch.setattr(
+            QtWidgets.QFileDialog,
+            "getExistingDirectory",
+            staticmethod(lambda *_args, **_kwargs: str(empty_dir)),
+        )
+        assert runtime._open_project_folder_dialog() == 1
+        assert warnings_seen
+        assert runtime._preview_path == cfg_c_path.resolve()
+
+        # Open Configuration loads an arbitrary JSON file.
+        monkeypatch.setattr(
+            QtWidgets.QFileDialog,
+            "getOpenFileName",
+            staticmethod(lambda *_args, **_kwargs: (str(cfg_a_path), "JSON (*.json)")),
+        )
+        assert runtime._open_config_dialog() == 0
+        assert runtime._preview_path == cfg_a_path.resolve()
+
+        # Save Screenshot delegates to plotter.screenshot.
+        shot_path = tmp_path / "workspace.png"
+        monkeypatch.setattr(
+            QtWidgets.QFileDialog,
+            "getSaveFileName",
+            staticmethod(lambda *_args, **_kwargs: (str(shot_path), "PNG (*.png)")),
+        )
+        captured_shots: list[str] = []
+        monkeypatch.setattr(
+            runtime.plotter, "screenshot", lambda target: captured_shots.append(str(target))
+        )
+        assert runtime._save_screenshot_from_menu() == 0
+        assert captured_shots == [str(shot_path)]
+    finally:
+        runtime.close()
+
+
+def test_shell_workspace_time_series_host_updates_menu_action_state(monkeypatch, tmp_path):
+    pytest.importorskip("qtpy")
+    pytest.importorskip("matplotlib")
+    pytest.importorskip("pyvistaqt")
+    pytest.importorskip("pyvista")
+    monkeypatch.setenv("QT_QPA_PLATFORM", "offscreen")
+
+    from qtpy import QtWidgets
+    from sphinxsim.visualization.preview_runtime import _ShellPreviewRuntime
+
+    app = QtWidgets.QApplication.instance() or QtWidgets.QApplication([])
+    out_dir = tmp_path / "run_out"
+    out_dir.mkdir()
+    (out_dir / "Observer_Pressure.dat").write_text("run_time Pressure\n0.0 1.0\n1.0 2.0\n", encoding="utf-8")
+
+    cfg_path = tmp_path / "config.json"
+    cfg_path.write_text(json.dumps(_minimal_fluid_config(), indent=2), encoding="utf-8")
+
+    runtime = _ShellPreviewRuntime()
+    monkeypatch.setattr(
+        "sphinxsim.visualization.preview.ConfigVisualizer._try_build_geometries",
+        lambda self, ndim, with_particles=False: None,
+    )
+    monkeypatch.setattr(
+        "sphinxsim.visualization.preview.ConfigVisualizer._ensure_shape_geometry_available",
+        lambda self, vtp_dir, allow_missing_geometry=False: None,
+    )
+    monkeypatch.setattr(
+        "sphinxsim.visualization.preview.ConfigVisualizer._populate_plotter",
+        lambda self, plotter, vtp_dir, latest_particle_vtps=None: None,
+    )
+
+    try:
+        runtime.show_time_series(out_dir)
+        app.processEvents()
+        window = runtime.plotter.app_window
+        assert [a.text() for a in window.menuBar().actions()] == [
+            "Simulation", "Investigation", "Setting", "Help"
+        ]
+        assert not runtime._workspace_menu_actions["save"].isEnabled()
+        assert not runtime._workspace_menu_actions["reload"].isEnabled()
+
+        assert runtime._open_config_file(cfg_path) == 0
+        app.processEvents()
+        assert runtime._workspace_menu_actions["save"].isEnabled()
+        assert runtime._workspace_menu_actions["reload"].isEnabled()
+    finally:
+        runtime.close()
+
+
+@pytest.mark.parametrize("accept_close", [False, True])
+def test_workspace_file_exit_respects_window_close(monkeypatch, accept_close):
+    pytest.importorskip("qtpy")
+    monkeypatch.setenv("QT_QPA_PLATFORM", "offscreen")
+    from qtpy import QtWidgets
+    from sphinxsim.visualization.preview_runtime import _ShellPreviewRuntime
+
+    app = QtWidgets.QApplication.instance() or QtWidgets.QApplication([])
+
+    class Window(QtWidgets.QMainWindow):
+        def closeEvent(self, event):
+            if accept_close:
+                event.accept()
+            else:
+                event.ignore()
+
+    window = Window()
+    runtime = _ShellPreviewRuntime()
+    runtime.plotter = SimpleNamespace(app_window=window)
+    runtime._install_workspace_menu_bar()
+    window.show()
+    app.processEvents()
+
+    runtime._workspace_menu_actions["exit"].trigger()
+
+    assert runtime._shell_exit_requested is accept_close
+    assert window.isVisible() is not accept_close
+    window.deleteLater()
+    app.processEvents()
+
+
+def test_bare_shell_opens_visualization_workspace_and_loads_via_file_menu(
+    monkeypatch, tmp_path, interactive_stdin, capsys
+):
+    pytest.importorskip("qtpy")
+    pytest.importorskip("pyvistaqt")
+    pytest.importorskip("pyvista")
+    monkeypatch.setenv("QT_QPA_PLATFORM", "offscreen")
+
+    import threading
+    from qtpy import QtWidgets
+    from sphinxsim import cli as cli_mod
+    from sphinxsim.visualization.preview_runtime import _ShellPreviewRuntime
+
+    app = QtWidgets.QApplication.instance() or QtWidgets.QApplication([])
+    project_dir = tmp_path / "demo_project"
+    project_dir.mkdir()
+    cfg_path = project_dir / "config.json"
+    cfg_path.write_text(json.dumps(_minimal_fluid_config(), indent=2), encoding="utf-8")
+
+    monkeypatch.setattr(
+        "sphinxsim.visualization.preview.ConfigVisualizer._try_build_geometries",
+        lambda self, ndim, with_particles=False: None,
+    )
+    monkeypatch.setattr(
+        "sphinxsim.visualization.preview.ConfigVisualizer._ensure_shape_geometry_available",
+        lambda self, vtp_dir, allow_missing_geometry=False: None,
+    )
+    monkeypatch.setattr(
+        "sphinxsim.visualization.preview.ConfigVisualizer._populate_plotter",
+        lambda self, plotter, vtp_dir, latest_particle_vtps=None: None,
+    )
+    monkeypatch.setattr(
+        QtWidgets.QFileDialog,
+        "getExistingDirectory",
+        staticmethod(lambda *_args, **_kwargs: str(project_dir)),
+    )
+
+    created_runtimes: list[_ShellPreviewRuntime] = []
+    real_runtime_cls = _ShellPreviewRuntime
+
+    def make_runtime():
+        rt = real_runtime_cls()
+        created_runtimes.append(rt)
+        return rt
+
+    monkeypatch.setattr(cli_mod, "_ShellPreviewRuntime", make_runtime)
+    loaded_on_main_thread = threading.Event()
+    load_errors: list[BaseException] = []
+    orig_pump_ui_events = real_runtime_cls.pump_ui_events
+
+    def load_via_gui_main_thread():
+        try:
+            rt = created_runtimes[0]
+            window = rt.plotter.app_window
+            assert window.windowTitle() == "SPHinXsim - Simulation Workspace"
+            assert [a.text() for a in window.menuBar().actions()] == [
+                "Simulation", "Investigation", "Setting", "Help"
+            ]
+            assert not rt._workspace_menu_actions["save"].isEnabled()
+            assert rt._json_editor is None
+            assert rt._open_project_folder_dialog() == 0
+            app.processEvents()
+            assert rt._json_editor is not None
+            assert rt._particle_visibility is not None
+            assert rt._workspace_menu_actions["save"].isEnabled()
+        except BaseException as exc:
+            load_errors.append(exc)
+        finally:
+            loaded_on_main_thread.set()
+
+    def wrapped_pump_ui_events(self):
+        orig_pump_ui_events(self)
+        if not loaded_on_main_thread.is_set() and created_runtimes:
+            load_via_gui_main_thread()
+
+    monkeypatch.setattr(real_runtime_cls, "pump_ui_events", wrapped_pump_ui_events)
+
+    def scripted_input(_prompt=""):
+        if scripted_input.step == 0:
+            scripted_input.step = 1
+            assert loaded_on_main_thread.wait(timeout=5.0)
+            assert not load_errors, repr(load_errors)
+            return "validate"
+        return "exit"
+
+    scripted_input.step = 0
+    monkeypatch.setattr("builtins.input", scripted_input)
+
+    assert main(["shell"]) == 0
+    captured = capsys.readouterr()
+    assert f"Reloaded and validated config: {cfg_path.resolve()}" in captured.out
+    assert created_runtimes[0].plotter is None
+
+
+def test_open_workspace_returns_nonzero_without_pyvistaqt(monkeypatch):
+    from sphinxsim.visualization.preview_runtime import _ShellPreviewRuntime
+
+    runtime = _ShellPreviewRuntime()
+    with patch.dict(sys.modules, {"pyvistaqt": None}):
+        assert runtime.open_workspace() == 1
+        assert runtime.plotter is None
